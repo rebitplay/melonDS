@@ -29,6 +29,7 @@
 #include "SPI.h"
 #include "SPI_Firmware.h"
 #include "WifiAP.h"
+#include "frontend/mic_blow.h"
 #include "wfc/net_wfc.h"
 #include "Savestate.h"
 #include "version.h"
@@ -103,6 +104,8 @@ constexpr u64 SaveFlushDelayMs = 2000;
 RebitMicBuffer rebitMic;
 bool micOpen = false;
 double micPhase = 0;
+bool blowHeld = false;
+int micBlowPos = 0;
 
 
 LayoutInfo CurrentLayout()
@@ -240,6 +243,21 @@ void UpdateInput()
     const bool lidClosed = bits & (1u << RETRO_DEVICE_ID_JOYPAD_L3);
     if (lidClosed != nds->IsLidClosed())
         nds->SetLidClosed(lidClosed);
+
+    const bool blowNow = (bits & (1u << RETRO_DEVICE_ID_JOYPAD_L2)) != 0;
+    if (blowNow)
+    {
+        // Do not replay real mic audio captured while the blow key was held.
+        rebitMic.clear();
+        if (!blowHeld)
+            nds->Mic.ClearInput();
+    }
+    else if (blowHeld)
+    {
+        // Clear buffered blow noise so the DS hears silence (or fresh mic PCM) right away.
+        nds->Mic.ClearInput();
+    }
+    blowHeld = blowNow;
 
     bool touchNow = false;
     const LayoutInfo info = CurrentLayout();
@@ -465,10 +483,23 @@ void StoreFirmware(const u8* data, u32 length)
     }
 }
 
-// The DS microphone reads at ~47.6 kHz; the host pushes 44.1 kHz mono. Nearest-sample resampling.
+// The DS microphone reads at ~47.6 kHz; L2 blow noise takes priority over the 44.1 kHz host mic.
 int MicRead(s16* data, int maxlength)
 {
-    if (!micOpen || !rebitMic.is_active() || maxlength <= 0)
+    if (!micOpen || maxlength <= 0)
+        return 0;
+    if (blowHeld)
+    {
+        constexpr int BlowLen = (int)(sizeof(mic_blow) / sizeof(mic_blow[0]));
+        for (int i = 0; i < maxlength; i++)
+        {
+            data[i] = mic_blow[micBlowPos++];
+            if (micBlowPos >= BlowLen)
+                micBlowPos = 0;
+        }
+        return maxlength;
+    }
+    if (!rebitMic.is_active())
         return 0;
     constexpr double Step = 44100.0 / 47605.0;
     static s16 source[RebitMicBuffer::Capacity];
@@ -540,6 +571,11 @@ RETRO_API void retro_init(void) {}
 RETRO_API void retro_deinit(void)
 {
     nds.reset();
+    rebitMic.set_active(false);
+    micOpen = false;
+    micPhase = 0;
+    blowHeld = false;
+    micBlowPos = 0;
 }
 
 RETRO_API void retro_get_system_info(retro_system_info* info)
