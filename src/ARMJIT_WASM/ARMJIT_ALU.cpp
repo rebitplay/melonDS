@@ -432,7 +432,19 @@ void Compiler::Comp_ALUOp(int op, int rd, bool setFlags, bool shifterCarry)
     if (!IsTest(op))
     {
         Code.LocalGet(LocalRes);
-        SetReg(rd);
+        if (rd == 15)
+        {
+            // as the interpreter: with S the CPSR comes back from the SPSR (an exception return,
+            // SUBS pc, lr, #4), without it the result is an ARM address
+            if (!setFlags)
+            {
+                Code.I32Const(~1);
+                Code.Op(W_I32And);
+            }
+            Comp_JumpToReg(setFlags);
+        }
+        else
+            SetReg(rd);
     }
 }
 

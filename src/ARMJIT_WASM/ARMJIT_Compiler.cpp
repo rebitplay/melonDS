@@ -747,18 +747,19 @@ Compiler::CompileFunc Compiler::GetCompileFuncUnmasked() const
     if (kind <= ARMInstrInfo::ak_CMN_IMM)
     {
         const bool test = kind >= ARMInstrInfo::ak_TST_REG_LSL_IMM;
-        if (!test && ((CurInstr.Instr >> 12) & 0xF) == 15)
-            return nullptr; // writes the PC
+        // a write to the PC jumps (Comp_ALUOp)
         return &Compiler::A_Comp_ALU;
     }
     const u32 instr = CurInstr.Instr;
     const u32 rd = (instr >> 12) & 0xF;
     const u32 rn = (instr >> 16) & 0xF;
-    const bool unconditional = CurInstr.Cond() == 0xE;
     if (kind >= ARMInstrInfo::ak_STR_REG_LSL && kind <= ARMInstrInfo::ak_LDRB_POST_IMM)
     {
-        // the PC as data or base with writeback stays with the interpreter
-        if (rd == 15 || (rn == 15 && (!(instr & (1 << 24)) || (instr & (1 << 21)))))
+        // the PC as data or base with writeback stays with the interpreter, except LDR pc from a
+        // pre-indexed address without writeback (a jump, Comp_MemAccess)
+        const bool loadPC = rd == 15 && (instr & (1 << 20)) && !(instr & (1 << 22))
+            && (instr & (1 << 24)) && !(instr & (1 << 21));
+        if ((rd == 15 && !loadPC) || (rn == 15 && (!(instr & (1 << 24)) || (instr & (1 << 21)))))
             return nullptr;
         return &Compiler::A_Comp_MemWB;
     }
@@ -801,17 +802,42 @@ Compiler::CompileFunc Compiler::GetCompileFuncUnmasked() const
     case ARMInstrInfo::ak_LDM: case ARMInstrInfo::ak_STM:
     {
         const bool load = instr & (1 << 20);
-        if (rn == 15 || (instr & (1 << 22)))
-            return nullptr; // user mode registers, or the PC as base
-        if ((instr & (1 << 15)) && (!load || !unconditional))
-            return nullptr; // storing the PC; a conditional jump through it
+        if (rn == 15)
+            return nullptr; // the PC as base
+        if (instr & (1 << 22))
+        {
+            // the user mode registers (thread contexts), not an exception return
+            if (load && (instr & (1 << 15)))
+                return nullptr;
+            return &Compiler::A_Comp_LDM_STM;
+        }
+        if ((instr & (1 << 15)) && !load)
+            return nullptr; // storing the PC
         return &Compiler::A_Comp_LDM_STM;
     }
     case ARMInstrInfo::ak_BX: case ARMInstrInfo::ak_BLX_REG:
-        return unconditional ? &Compiler::A_Comp_BranchXchangeReg : nullptr;
+        return &Compiler::A_Comp_BranchXchangeReg;
     default:
         return nullptr;
     }
+}
+
+// An ARM instruction whose native code flushes the register cache (a jump through a register, the
+// user mode block transfers)
+bool Compiler::FlushesRegisters() const
+{
+    const u16 kind = CurInstr.Info.Kind;
+    const u32 instr = CurInstr.Instr;
+    const u32 rd = (instr >> 12) & 0xF;
+    if (kind == ARMInstrInfo::ak_BX || kind == ARMInstrInfo::ak_BLX_REG)
+        return true;
+    if (kind == ARMInstrInfo::ak_LDM || kind == ARMInstrInfo::ak_STM)
+        return (instr & (1 << 22)) || ((instr & (1 << 20)) && (instr & (1 << 15)));
+    if (kind <= ARMInstrInfo::ak_CMN_IMM)
+        return kind < ARMInstrInfo::ak_TST_REG_LSL_IMM && rd == 15;
+    if (kind >= ARMInstrInfo::ak_STR_REG_LSL && kind <= ARMInstrInfo::ak_LDRB_POST_IMM)
+        return rd == 15;
+    return false;
 }
 
 bool Compiler::CanCompile(bool thumb, u16 kind) const
@@ -951,6 +977,16 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
             else
             {
                 IrregularCycles = comp == nullptr;
+
+                if (cond < 0xE && comp != nullptr && FlushesRegisters())
+                {
+                    // a conditional jump through a register hands the registers and the CPSR back
+                    // to memory inside the condition: do it before, so both ways agree, and load
+                    // this instruction's operands again
+                    RegCache.Flush();
+                    SaveCPSR();
+                    RegCache.Prepare(Thumb, i);
+                }
 
                 if (cond < 0xE)
                 {

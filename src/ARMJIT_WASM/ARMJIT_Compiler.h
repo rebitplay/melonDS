@@ -128,9 +128,12 @@ private:
     bool CPSRDirty = false;
     bool IrregularCycles = false;
     bool Exit = false;
+    bool LoadCyclesAfterJump = false; // A_Comp_LDM_STM: the block transfer leaves the cycles to it
 
     CompileFunc GetCompileFunc() const;
     void Comp_IdleLoopReadsRAM();
+    void Comp_JumpToRegInline();
+    bool FlushesRegisters() const;
     CompileFunc GetCompileFuncUnmasked() const;
 
     u32 ImportFunc(u32 pointer, u8 type);

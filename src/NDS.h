@@ -415,6 +415,7 @@ public: // TODO: Encapsulate the rest of these members
     u32 RunFrame();
 
     bool IsRunning() const noexcept { return Running; }
+    bool IsRunningGame() const noexcept { return RunningGame; }
 
     void TouchScreen(u16 x, u16 y);
     void ReleaseScreen();

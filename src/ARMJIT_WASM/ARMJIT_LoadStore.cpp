@@ -30,6 +30,132 @@ enum
     memop_SubtractOffset = 1 << 4,
 };
 
+// A_LDM / A_STM with the S bit and no loaded PC: the user mode registers (the SDK's thread context
+// save and load), in the interpreter's order of mode switches and writebacks, through the JIT's slow
+// memory functions; the block adds the cycles as for any block transfer.
+template <bool Store, int Num>
+void UserBlockTransfer(ARM* cpu, u32 instr)
+{
+    const u32 baseid = (instr >> 16) & 0xF;
+    u32 base = cpu->R[baseid];
+    const u32 oldbase = base;
+    u32 wbbase = 0;
+    bool preinc = instr & (1 << 24);
+    auto read = [cpu](u32 addr) -> u32
+    {
+        return Num == 0 ? SlowRead9<u32, 0>(addr, (ARMv5*)cpu) : SlowRead7<u32, 0>(addr);
+    };
+    auto write = [cpu](u32 addr, u32 val)
+    {
+        if (Num == 0)
+            SlowWrite9<u32, 0>(addr, (ARMv5*)cpu, val);
+        else
+            SlowWrite7<u32, 0>(addr, val);
+    };
+
+    if (!(instr & (1 << 23)))
+    {
+        base -= 4 * __builtin_popcount(instr & 0xFFFF);
+        if (instr & (1 << 21))
+        {
+            if (Store)
+                cpu->R[baseid] = base;
+            else
+                wbbase = base;
+        }
+        preinc = !preinc;
+    }
+
+    if (Store)
+    {
+        bool isbanked = false;
+        const u32 mode = cpu->CPSR & 0x1F;
+        if (mode == 0x11)
+            isbanked = baseid >= 8 && baseid < 15;
+        else if (mode != 0x10 && mode != 0x1F)
+            isbanked = baseid >= 13 && baseid < 15;
+
+        cpu->UpdateMode(cpu->CPSR, (cpu->CPSR & ~0x1F) | 0x10, true);
+        for (u32 i = 0; i < 16; i++)
+        {
+            if (!(instr & (1 << i)))
+                continue;
+            if (preinc)
+                base += 4;
+            if (i == baseid && !isbanked)
+                write(base, (Num == 0 || !(instr & ((1 << i) - 1))) ? oldbase : base);
+            else
+                write(base, cpu->R[i]);
+            if (!preinc)
+                base += 4;
+        }
+        cpu->UpdateMode((cpu->CPSR & ~0x1F) | 0x10, cpu->CPSR, true);
+        if ((instr & (1 << 23)) && (instr & (1 << 21)))
+            cpu->R[baseid] = base;
+        return;
+    }
+
+    cpu->UpdateMode(cpu->CPSR, (cpu->CPSR & ~0x1F) | 0x10, true);
+    for (int i = 0; i < 15; i++)
+    {
+        if (!(instr & (1 << i)))
+            continue;
+        if (preinc)
+            base += 4;
+        cpu->R[i] = read(base);
+        if (!preinc)
+            base += 4;
+    }
+    if (instr & (1 << 21))
+    {
+        if (instr & (1 << 23))
+            wbbase = base;
+        if (instr & (1 << baseid))
+        {
+            if (Num == 0)
+            {
+                const u32 rlist = instr & 0xFFFF;
+                if ((!(rlist & ~(1 << baseid))) || (rlist & ~((2 << baseid) - 1)))
+                    cpu->R[baseid] = wbbase;
+            }
+        }
+        else
+            cpu->R[baseid] = wbbase;
+    }
+    cpu->UpdateMode((cpu->CPSR & ~0x1F) | 0x10, cpu->CPSR, true);
+}
+
+// A_LDM's cycles with the PC loaded, as the interpreter: the data timing of its reads (DataRead32,
+// then DataRead32S, at the transfer's addresses: the front end's DataCycles may come from a run that
+// skipped the instruction) and AddCycles_CDI after the jump, with the new code timing.
+template <int Num>
+void AddLoadCyclesAfterJump(ARM* cpu, u32 first, u32 count)
+{
+    if (Num == 0)
+    {
+        ARMv5* cpu9 = (ARMv5*)cpu;
+        cpu->DataRegion = first;
+        for (u32 i = 0; i < count; i++)
+        {
+            const u32 addr = (first & ~3) + i * 4;
+            const s32 cycles = (addr < cpu9->ITCMSize || (addr & cpu9->DTCMMask) == cpu9->DTCMBase)
+                ? 1 : cpu9->MemTimings[addr >> 12][i == 0 ? 2 : 3];
+            cpu->DataCycles = i == 0 ? cycles : cpu->DataCycles + cycles;
+        }
+    }
+    else
+    {
+        cpu->DataRegion = first & ~3;
+        for (u32 i = 0; i < count; i++)
+        {
+            const u32 addr = (first & ~3) + i * 4;
+            const s32 cycles = cpu->NDS.ARM7MemTimings[addr >> 15][i == 0 ? 2 : 3];
+            cpu->DataCycles = i == 0 ? cycles : cpu->DataCycles + cycles;
+        }
+    }
+    cpu->AddCycles_CDI();
+}
+
 void JumpTo9(ARMv5* cpu, u32 addr, u32 restoreCPSR)
 {
     cpu->JumpToJIT(addr, restoreCPSR);
@@ -493,7 +619,18 @@ void Compiler::Comp_MemAccess(int rd, int rn, const MemOffset& offset, int size,
     else
     {
         Comp_MemRead(size, flags & memop_SignExtend);
-        SetReg(rd);
+        if (rd == 15)
+        {
+            // LDR pc (an IRQ handler's address, a far jump): the ARM9 interworks, the ARM7 stays in ARM
+            if (Num == 1)
+            {
+                Code.I32Const(~1);
+                Code.Op(W_I32And);
+            }
+            Comp_JumpToReg(false);
+        }
+        else
+            SetReg(rd);
     }
 }
 
@@ -507,10 +644,14 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
 
     s32 offset = (regsCount * 4) * (decrement ? -1 : 1);
 
-    if (!store)
-        Comp_AddCycles_CDI();
-    else
-        Comp_AddCycles_CD();
+    // (A_Comp_LDM_STM adds a conditional LDM pc's after the jump)
+    if (!LoadCyclesAfterJump)
+    {
+        if (!store)
+            Comp_AddCycles_CDI();
+        else
+            Comp_AddCycles_CD();
+    }
 
     // the first address
     PushReg(rn);
@@ -520,6 +661,11 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
         Code.I32Const(preinc ? 4 : 0);
     Code.Op(W_I32Add);
     Code.LocalSet(LocalT);
+    if (LoadCyclesAfterJump)
+    {
+        Code.LocalGet(LocalT);
+        Code.LocalSet(LocalCond);
+    }
 
     // Inline when the whole transfer is in one fast region (and, for a store, no JIT code in the
     // 512-byte pages of its first and last word); otherwise the slow block transfer function.
@@ -725,19 +871,243 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
     return offset;
 }
 
-// A branch to the address on the stack. Only for unconditional instructions: it hands the
-// registers back to memory, as ARM::JumpTo may switch modes.
+// A branch to the address on the stack. It hands the registers back to memory, as ARM::JumpTo may
+// switch modes; for a conditional one CompileBlock does that before the condition
+// (FlushesRegisters), so both ways leave the cache the same.
 void Compiler::Comp_JumpToReg(bool restoreCPSR)
 {
     IrregularCycles = true;
     Code.LocalSet(LocalA);
     SaveCPSR();
     RegCache.Flush();
-    Code.LocalGet(LocalCPU);
-    Code.LocalGet(LocalA);
-    Code.I32Const(restoreCPSR ? 1 : 0);
-    EmitCall(ImportFunc(Num == 0 ? Pointer(&JumpTo9) : Pointer(&JumpTo7), Type_Void3));
+    // the common branch (no mode change; on the ARM9 within the code region, executable, the game
+    // running) inline: JumpToJIT's state and cycles without a call
+    const bool inlineJump = !restoreCPSR && (Num == 1 || NDS.IsRunningGame());
+    if (inlineJump)
+        Comp_JumpToRegInline();
+    else
+    {
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalA);
+        Code.I32Const(restoreCPSR ? 1 : 0);
+        EmitCall(ImportFunc(Num == 0 ? Pointer(&JumpTo9) : Pointer(&JumpTo7), Type_Void3));
+    }
     LoadCPSR();
+}
+
+// LocalA: the target (bit 0 Thumb). LocalT: Thumb, LocalT2: the aligned address, LocalT3: cycles.
+void Compiler::Comp_JumpToRegInline()
+{
+    Code.LocalGet(LocalA);
+    Code.I32Const(1);
+    Code.Op(W_I32And);
+    Code.LocalSet(LocalT);
+    // aligned: & ~1 for Thumb, & ~3 for ARM
+    Code.LocalGet(LocalA);
+    Code.I32Const(~3);
+    Code.LocalGet(LocalT);
+    Code.I32Const(1);
+    Code.Op(W_I32Shl);
+    Code.Op(W_I32Or);
+    Code.Op(W_I32And);
+    Code.LocalSet(LocalT2);
+
+    auto setPCAndMode = [this]()
+    {
+        // R15 = aligned + 4 (ARM) or + 2 (Thumb); the CPSR's T bit
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalT2);
+        Code.I32Const(4);
+        Code.Op(W_I32Add);
+        Code.LocalGet(LocalT);
+        Code.I32Const(1);
+        Code.Op(W_I32Shl);
+        Code.Op(W_I32Sub);
+        Code.I32Store(OffR + 15 * 4);
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalCPU);
+        Code.I32Load(OffCPSR);
+        Code.I32Const(~0x20);
+        Code.Op(W_I32And);
+        Code.LocalGet(LocalT);
+        Code.I32Const(5);
+        Code.Op(W_I32Shl);
+        Code.Op(W_I32Or);
+        Code.I32Store(OffCPSR);
+    };
+
+    if (Num == 1)
+    {
+        // ARMv4::JumpToJIT: CodeRegion and CodeCycles from the address, the cycles from the table
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalA);
+        Code.I32Const(24);
+        Code.Op(W_I32ShrU);
+        Code.I32Store(OffCodeRegion);
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalA);
+        Code.I32Const(15);
+        Code.Op(W_I32ShrU);
+        Code.I32Store(OffCodeCycles);
+        // &ARM7MemTimings[addr >> 15][thumb ? 0 : 2]
+        Code.LocalGet(LocalA);
+        Code.I32Const(13);
+        Code.Op(W_I32ShrU);
+        Code.I32Const(~3);
+        Code.Op(W_I32And);
+        Code.I32Const(Pointer(&NDS.ARM7MemTimings[0][0]) + 2);
+        Code.Op(W_I32Add);
+        Code.LocalGet(LocalT);
+        Code.I32Const(1);
+        Code.Op(W_I32Shl);
+        Code.Op(W_I32Sub);
+        Code.LocalSet(LocalT3);
+        Code.LocalGet(LocalCycles);
+        Code.LocalGet(LocalT3);
+        Code.I32Load8U(0);
+        Code.Op(W_I32Add);
+        Code.LocalGet(LocalT3);
+        Code.I32Load8U(1);
+        Code.Op(W_I32Add);
+        Code.LocalSet(LocalCycles);
+        setPCAndMode();
+        return;
+    }
+
+    // ARMv5::JumpToJIT inline when the code region stays and the PU lets it execute
+    Code.LocalGet(LocalT2);
+    Code.I32Const(24);
+    Code.Op(W_I32ShrU);
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(OffR + 15 * 4);
+    Code.I32Const(24);
+    Code.Op(W_I32ShrU);
+    Code.Op(W_I32Eq);
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(offsetof(ARMv5, PU_Map));
+    Code.LocalGet(LocalT2);
+    Code.I32Const(12);
+    Code.Op(W_I32ShrU);
+    Code.Op(W_I32Add);
+    Code.I32Load8U(0);
+    Code.I32Const(2);
+    Code.Op(W_I32ShrU);
+    Code.I32Const(1);
+    Code.Op(W_I32And);
+    Code.Op(W_I32And);
+    Code.If();
+    {
+        // RegionCodeCycles = MemTimings[addr >> 12][0], kept in LocalT3
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalT2);
+        Code.I32Const(10);
+        Code.Op(W_I32ShrU);
+        Code.I32Const(~3);
+        Code.Op(W_I32And);
+        Code.Op(W_I32Add);
+        Code.I32Load8U(offsetof(ARMv5, MemTimings));
+        Code.LocalTee(LocalT3);
+        Code.I32Store(offsetof(ARMv5, RegionCodeCycles));
+
+        // a fetch's cycles (CodeRead32): 1 from the ITCM; cached memory (0xFF) kCodeCacheTiming (3)
+        // for a branch or a new 32-byte line, else 1; otherwise the region's
+        auto fetchCycles = [this](auto pushAddr, bool branch)
+        {
+            pushAddr();
+            Code.LocalGet(LocalITCMSize);
+            Code.Op(W_I32LtU);
+            Code.IfI32();
+            Code.I32Const(1);
+            Code.Else();
+            Code.LocalGet(LocalT3);
+            Code.I32Const(0xFF);
+            Code.Op(W_I32Eq);
+            Code.IfI32();
+            if (branch)
+                Code.I32Const(3);
+            else
+            {
+                Code.I32Const(3);
+                Code.I32Const(1);
+                pushAddr();
+                Code.I32Const(0x1F);
+                Code.Op(W_I32And);
+                Code.Op(W_I32Eqz);
+                Code.Op(W_Select);
+            }
+            Code.Else();
+            Code.LocalGet(LocalT3);
+            Code.End();
+            Code.End();
+        };
+        // the first fetch: aligned - 2 for a Thumb target at 2 mod 4, else aligned
+        auto first = [this]()
+        {
+            Code.LocalGet(LocalT2);
+            Code.LocalGet(LocalT);
+            Code.LocalGet(LocalT2);
+            Code.I32Const(1);
+            Code.Op(W_I32ShrU);
+            Code.Op(W_I32And);
+            Code.I32Const(1);
+            Code.Op(W_I32Shl);
+            Code.Op(W_I32Sub);
+        };
+        // the second: the new R15 (aligned + 4 for ARM, + 2 for Thumb), only for ARM or Thumb at 2 mod 4
+        auto second = [this]()
+        {
+            Code.LocalGet(LocalT2);
+            Code.I32Const(4);
+            Code.Op(W_I32Add);
+            Code.LocalGet(LocalT);
+            Code.I32Const(1);
+            Code.Op(W_I32Shl);
+            Code.Op(W_I32Sub);
+        };
+        fetchCycles(first, true);
+        Code.LocalSet(LocalB);
+        // two fetches unless Thumb at a word boundary
+        Code.LocalGet(LocalT);
+        Code.Op(W_I32Eqz);
+        Code.LocalGet(LocalT2);
+        Code.I32Const(1);
+        Code.Op(W_I32ShrU);
+        Code.I32Const(1);
+        Code.Op(W_I32And);
+        Code.Op(W_I32Or);
+        Code.IfI32();
+        {
+            fetchCycles(second, false);
+            Code.LocalTee(LocalRes);
+            Code.LocalGet(LocalB);
+            Code.Op(W_I32Add);
+            // CodeCycles: the last fetch's
+            Code.LocalGet(LocalCPU);
+            Code.LocalGet(LocalRes);
+            Code.I32Store(OffCodeCycles);
+        }
+        Code.Else();
+        {
+            Code.LocalGet(LocalCPU);
+            Code.LocalGet(LocalB);
+            Code.I32Store(OffCodeCycles);
+            Code.LocalGet(LocalB);
+        }
+        Code.End();
+        Code.LocalGet(LocalCycles);
+        Code.Op(W_I32Add);
+        Code.LocalSet(LocalCycles);
+        setPCAndMode();
+    }
+    Code.Else();
+    {
+        Code.LocalGet(LocalCPU);
+        Code.LocalGet(LocalA);
+        Code.I32Const(0);
+        EmitCall(ImportFunc(Pointer(&JumpTo9), Type_Void3));
+    }
+    Code.End();
 }
 
 void Compiler::A_Comp_MemWB()
@@ -815,6 +1185,31 @@ void Compiler::A_Comp_LDM_STM()
 {
     u16 regs = CurInstr.Instr & 0xFFFF;
 
+    if (CurInstr.Instr & (1 << 22))
+    {
+        // the user mode registers (GetCompileFuncUnmasked: no loaded PC; a conditional one comes
+        // with the registers already flushed, CompileBlock)
+        const bool store = !(CurInstr.Instr & (1 << 20));
+        if (store)
+            Comp_AddCycles_CD();
+        else
+            Comp_AddCycles_CDI();
+        SaveCPSR();
+        RegCache.Flush();
+        if (store && (regs & (1 << 15)))
+        {
+            Code.LocalGet(LocalCPU);
+            Code.I32Const(R15);
+            Code.I32Store(OffR + 15 * 4);
+        }
+        Code.LocalGet(LocalCPU);
+        Code.I32Const(CurInstr.Instr);
+        void (*helper)(ARM*, u32) = Num == 0 ? (store ? &UserBlockTransfer<true, 0> : &UserBlockTransfer<false, 0>)
+                                             : (store ? &UserBlockTransfer<true, 1> : &UserBlockTransfer<false, 1>);
+        EmitCall(ImportFunc(Pointer(helper), Type_Void2));
+        return;
+    }
+
     bool load = CurInstr.Instr & (1 << 20);
     bool pre = CurInstr.Instr & (1 << 24);
     bool add = CurInstr.Instr & (1 << 23);
@@ -824,6 +1219,8 @@ void Compiler::A_Comp_LDM_STM()
     if (load && writeback && (regs & (1 << rn)))
         writeback = (Num == 0 && !(regs & ~(1 << rn))) || (regs & ~((2 << rn) - 1));
 
+    // a conditional LDM pc (interpreted until build 8) takes the interpreter's cycles: after the jump
+    LoadCyclesAfterJump = load && (regs & (1 << 15)) && CurInstr.Cond() < 0xE;
     s32 offset = Comp_MemAccessBlock(rn, regs, !load, pre, !add, load && writeback);
 
     if (writeback && offset)
@@ -846,7 +1243,15 @@ void Compiler::A_Comp_LDM_STM()
             Code.Op(W_I32And);
         }
         Comp_JumpToReg(false);
+        if (LoadCyclesAfterJump)
+        {
+            Code.LocalGet(LocalCPU);
+            Code.LocalGet(LocalCond); // the first address (Comp_MemAccessBlock)
+            Code.I32Const(__builtin_popcount(regs));
+            EmitCall(ImportFunc(Num == 0 ? Pointer(&AddLoadCyclesAfterJump<0>) : Pointer(&AddLoadCyclesAfterJump<1>), Type_Void3));
+        }
     }
+    LoadCyclesAfterJump = false;
 }
 
 void Compiler::A_Comp_BranchXchangeReg()
