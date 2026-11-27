@@ -581,7 +581,40 @@ void DMA::Run9()
     }
     else
     {
-        while (IterCount > 0 && !Stall)
+        bool sliceDone = false;
+        // Rebit: geometry commands from main RAM into the GXFIFO (a game's display lists, most of a 3D
+        // frame's DMA): UnitTimings9_32's main RAM burst timings, the main RAM read and the write to the
+        // FIFO port as below, without the per-word region lookups and the read and write dispatch
+        if (IsGXFIFODMA && SrcAddrInc > 0 && NDS.ConsoleType == 0)
+        {
+            const auto& bursts = NDS.ARM9MemTimings[CurDstAddr >> 14][6] == 2
+                ? DMATiming::MRAMRead32Bursts[0] : DMATiming::MRAMRead32Bursts[1];
+            while (IterCount > 0 && !Stall && (CurSrcAddr >> 24) == 0x02
+                && NDS.ARM9Regions[CurSrcAddr >> 14] == Mem9_MainRAM)
+            {
+                if (burststart || MRAMBurstTable[MRAMBurstCount] == 0)
+                {
+                    MRAMBurstCount = 0;
+                    MRAMBurstTable = bursts;
+                }
+                NDS.ARM9Timestamp += ((u32)MRAMBurstTable[MRAMBurstCount++] << NDS.ARM9ClockShift);
+                burststart = false;
+
+                NDS.GPU.GPU3D.Write32(CurDstAddr, *(u32*)&NDS.MainRAM[CurSrcAddr & ~0x3 & NDS.MainRAMMask]);
+
+                CurSrcAddr += SrcAddrInc<<2;
+                IterCount--;
+                RemCount--;
+
+                if (NDS.ARM9Timestamp >= NDS.ARM9Target)
+                {
+                    sliceDone = true;
+                    break;
+                }
+            }
+        }
+
+        while (!sliceDone && IterCount > 0 && !Stall)
         {
             NDS.ARM9Timestamp += (UnitTimings9_32(burststart) << NDS.ARM9ClockShift);
             burststart = false;
