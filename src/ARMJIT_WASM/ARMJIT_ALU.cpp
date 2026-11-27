@@ -4,6 +4,7 @@
     instruction or the end of the block needs them (the front end's SetFlags).
 */
 #include "ARMJIT_Compiler.h"
+#include "../NDS.h"
 
 #include "../ARM.h"
 #include "ARMJIT_Locals.h"
@@ -507,6 +508,298 @@ void Compiler::A_Comp_ALU()
         Comp_AddCycles_C();
 
     Comp_ALUOp(op, rd, s, shifterCarry);
+}
+
+// The ARM7's multiply time: 1-4 cycles by how many bytes of the operand are significant (ARMInterpreter's
+// A_MUL etc. and T_MUL_REG), plus `base`; the signed forms count leading 0xFF bytes as insignificant too.
+// Added to the cycle local, where the interpreter would have added them.
+void Compiler::Comp_MulCycles7(int reg, bool signedBytes, s32 base)
+{
+    PushReg(reg);
+    if (signedBytes)
+    {
+        Code.LocalTee(LocalT);
+        Code.LocalGet(LocalT);
+        Code.I32Const(31);
+        Code.Op(W_I32ShrS);
+        Code.Op(W_I32Xor);
+    }
+    Code.LocalSet(LocalT);
+    Code.LocalGet(LocalCycles);
+    Code.I32Const(base + 1);
+    Code.Op(W_I32Add);
+    for (s32 limit : {0xFF, 0xFFFF, 0xFFFFFF})
+    {
+        Code.LocalGet(LocalT);
+        Code.I32Const(limit);
+        Code.Op(W_I32GtU);
+        Code.Op(W_I32Add);
+    }
+    Code.LocalSet(LocalCycles);
+}
+
+// MUL, MLA, UMULL, UMLAL, SMULL, SMLAL: ARMInterpreter_ALU.cpp's results, flags (NZ; the ARM7 also
+// clears C) and cycles, the cycles added at the same point as the interpreter's AddCycles_CI
+void Compiler::A_Comp_MUL()
+{
+    const u32 instr = CurInstr.Instr;
+    const u16 kind = CurInstr.Info.Kind;
+    const int rm = instr & 0xF, rs = (instr >> 8) & 0xF, rdLo = (instr >> 12) & 0xF, rdHi = (instr >> 16) & 0xF;
+    const bool s = instr & (1 << 20);
+    const bool isLong = kind != ak_MUL && kind != ak_MLA;
+    const bool isSigned = kind == ak_SMULL || kind == ak_SMLAL;
+    const bool accumulate = kind == ak_MLA || kind == ak_UMLAL || kind == ak_SMLAL;
+
+    // the cycles first: the ARM7's count reads Rs before a result may replace it
+    const s32 base = Num ? NDS.ARM7MemTimings[CurInstr.CodeCycles][2] : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles);
+    if (Num == 0)
+        Comp_AddCycles(base + (s ? 3 : 1));
+    else
+        Comp_MulCycles7(rs, kind != ak_UMULL && kind != ak_UMLAL, base + (kind == ak_MUL ? 0 : 1));
+
+    if (!isLong)
+    {
+        PushReg(rm);
+        PushReg(rs);
+        Code.Op(W_I32Mul);
+        if (accumulate)
+        {
+            PushReg(rdLo); // MLA's Rn
+            Code.Op(W_I32Add);
+        }
+        Code.LocalTee(LocalRes);
+        SetReg(rdHi);
+    }
+    else
+    {
+        const u8 extend = isSigned ? W_I64ExtendI32S : W_I64ExtendI32U;
+        PushReg(rm);
+        Code.Op(extend);
+        PushReg(rs);
+        Code.Op(extend);
+        Code.Op(W_I64Mul);
+        if (accumulate)
+        {
+            PushReg(rdLo);
+            Code.Op(W_I64ExtendI32U);
+            PushReg(rdHi);
+            Code.Op(W_I64ExtendI32U);
+            Code.I64Const(32);
+            Code.Op(W_I64Shl);
+            Code.Op(W_I64Or);
+            Code.Op(W_I64Add);
+        }
+        Code.LocalSet(LocalI64);
+        Code.LocalGet(LocalI64);
+        Code.Op(W_I32WrapI64);
+        Code.LocalSet(LocalA);
+        Code.LocalGet(LocalI64);
+        Code.I64Const(32);
+        Code.Op(W_I64ShrU);
+        Code.Op(W_I32WrapI64);
+        Code.LocalSet(LocalB);
+        if (s)
+        {
+            // N from bit 63 and Z from all 64 bits: the high word, or 1 when only the low word is set
+            Code.LocalGet(LocalB);
+            Code.LocalGet(LocalI64);
+            Code.Op(W_I64Eqz);
+            Code.Op(W_I32Eqz);
+            Code.Op(W_I32Or);
+            Code.LocalSet(LocalRes);
+        }
+        // the interpreter's order: RdLo, then RdHi (the same register ends up with the high word)
+        Code.LocalGet(LocalA);
+        SetReg(rdLo);
+        Code.LocalGet(LocalB);
+        SetReg(rdHi);
+    }
+
+    if (s)
+    {
+        Comp_WriteFlags(flag_N | flag_Z);
+        if (Num == 1)
+        {
+            Code.LocalGet(LocalCPSR);
+            Code.I32Const(~(1 << 29));
+            Code.Op(W_I32And);
+            Code.LocalSet(LocalCPSR);
+            CPSRDirty = true;
+        }
+    }
+}
+
+// AddCycles_C as the interpreter adds it (now, not with the block's constant cycles), for instructions
+// that used to be interpreted, so the cycles any later call in the block sees stay the same
+void Compiler::Comp_AddCyclesNow_C()
+{
+    Comp_AddCycles(Num ? NDS.ARM7MemTimings[CurInstr.CodeCycles][Thumb ? 1 : 3]
+                       : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles));
+}
+
+void Compiler::Comp_InterpretInPlace()
+{
+    // what the interpreter reads, as the interpreted path leaves it
+    BitSet16 dirty(RegCache.DirtyRegs);
+    for (int reg : dirty)
+        SaveReg(reg, RegCache.Mapping[reg]);
+    Code.LocalGet(LocalCPU);
+    Code.LocalGet(LocalCPSR);
+    Code.I32Store(OffCPSR);
+    Code.LocalGet(LocalCPU);
+    Code.I32Const(R15);
+    Code.I32Store(OffR + 15 * 4);
+    Code.LocalGet(LocalCPU);
+    Code.I32Const(CurInstr.CodeCycles);
+    Code.I32Store(OffCodeCycles);
+    Code.LocalGet(LocalCPU);
+    Code.I32Const(CurInstr.Instr);
+    Code.I32Store(OffCurInstr);
+    Comp_CallInterpreter(InterpretARM[CurInstr.Info.Kind]);
+    // a mode switch may have changed the banked registers under the block's copies
+    BitSet16 loaded(RegCache.LoadedRegs);
+    for (int reg : loaded)
+        LoadReg(reg, RegCache.Mapping[reg]);
+}
+
+// CLZ Rd, Rm on the ARM9 (A_CLZ's loop counts 32 for zero, as i32.clz)
+void Compiler::A_Comp_CLZ()
+{
+    PushReg(CurInstr.Instr & 0xF);
+    Code.Op(W_I32Clz);
+    SetReg((CurInstr.Instr >> 12) & 0xF);
+    Comp_AddCyclesNow_C();
+}
+
+// MCR p15 to a c7 cache operation that CP15Write ignores (data cache clean/invalidate, drain write
+// buffer...): only its cycles (A_MCR's AddCycles_CI(2)); user mode makes it undefined (the interpreter)
+void Compiler::A_Comp_MCR()
+{
+    Code.LocalGet(LocalCPSR);
+    Code.I32Const(0x1F);
+    Code.Op(W_I32And);
+    Code.I32Const(0x10);
+    Code.Op(W_I32Eq);
+    Code.If();
+    Comp_InterpretInPlace();
+    Code.Else();
+    Comp_AddCycles(((R15 & 0x2) ? 0 : CurInstr.CodeCycles) + 2);
+    Code.End();
+    CPSRDirty = true;
+}
+
+// MRS Rd, CPSR (A_MRS)
+void Compiler::A_Comp_MRS()
+{
+    Code.LocalGet(LocalCPSR);
+    SetReg((CurInstr.Instr >> 12) & 0xF);
+    Comp_AddCyclesNow_C();
+}
+
+// MSR CPSR_<fields>, Rm/#imm (A_MSR_REG/A_MSR_IMM without the SPSR bit): the masked write in the block.
+// A write that changes the mode switches register banks (UpdateMode): the interpreter does that one,
+// with the block's registers in memory around it.
+void Compiler::A_Comp_MSR()
+{
+    const u32 instr = CurInstr.Instr;
+    u32 mask = 0;
+    if (instr & (1 << 16)) mask |= 0x000000FF;
+    if (instr & (1 << 17)) mask |= 0x0000FF00;
+    if (instr & (1 << 18)) mask |= 0x00FF0000;
+    if (instr & (1 << 19)) mask |= 0xFF000000;
+    mask &= 0xFFFFFFDF; // never the T bit
+
+    // the value, bit 4 forced to 1
+    if (CurInstr.Info.Kind == ak_MSR_IMM)
+        Code.I32Const(ROR(instr & 0xFF, (instr >> 7) & 0x1E) | 0x10);
+    else
+    {
+        PushReg(instr & 0xF);
+        Code.I32Const(0x10);
+        Code.Op(W_I32Or);
+    }
+    Code.LocalSet(LocalB);
+
+    // the mask: user mode cannot write the control byte
+    if (mask & 0xFF)
+    {
+        Code.I32Const(mask);
+        Code.I32Const(mask & 0xFFFFFF00);
+        Code.LocalGet(LocalCPSR);
+        Code.I32Const(0x1F);
+        Code.Op(W_I32And);
+        Code.I32Const(0x10);
+        Code.Op(W_I32Ne);
+        Code.Op(W_Select);
+    }
+    else
+        Code.I32Const(mask);
+    Code.LocalSet(LocalA);
+
+    // new CPSR = (CPSR & ~mask) | (value & mask)
+    Code.LocalGet(LocalCPSR);
+    Code.LocalGet(LocalA);
+    Code.I32Const(-1);
+    Code.Op(W_I32Xor);
+    Code.Op(W_I32And);
+    Code.LocalGet(LocalB);
+    Code.LocalGet(LocalA);
+    Code.Op(W_I32And);
+    Code.Op(W_I32Or);
+    Code.LocalSet(LocalRes);
+
+    auto writeInBlock = [&]() {
+        Code.LocalGet(LocalRes);
+        Code.LocalSet(LocalCPSR);
+        Comp_AddCyclesNow_C();
+    };
+
+    if (mask & 0xFF)
+    {
+        Code.LocalGet(LocalRes);
+        Code.LocalGet(LocalCPSR);
+        Code.Op(W_I32Xor);
+        Code.I32Const(0x1F);
+        Code.Op(W_I32And);
+        Code.If();
+        {
+            // a mode change switches register banks: the interpreter does that one
+            Comp_InterpretInPlace();
+        }
+        Code.Else();
+        writeInBlock();
+        Code.End();
+    }
+    else
+        writeInBlock();
+    CPSRDirty = true;
+}
+
+// Thumb MUL: T_MUL_REG's result, NZ (and the ARM7's cleared C) and cycles (the ARM7's by Rd's old value)
+void Compiler::T_Comp_MUL()
+{
+    const u32 instr = CurInstr.Instr;
+    const int rd = instr & 0x7, rm = (instr >> 3) & 0x7;
+    const s32 base = Num ? NDS.ARM7MemTimings[CurInstr.CodeCycles][0] : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles);
+    if (Num == 0)
+        Comp_AddCycles(base + 3);
+    else
+        Comp_MulCycles7(rd, false, base);
+
+    PushReg(rd);
+    PushReg(rm);
+    Code.Op(W_I32Mul);
+    Code.LocalTee(LocalRes);
+    SetReg(rd);
+    Comp_WriteFlags(flag_N | flag_Z);
+    if (Num == 1)
+    {
+        Code.LocalGet(LocalCPSR);
+        Code.I32Const(~(1 << 29));
+        Code.Op(W_I32And);
+        Code.LocalSet(LocalCPSR);
+        CPSRDirty = true;
+    }
 }
 
 void Compiler::T_Comp_ShiftImm()

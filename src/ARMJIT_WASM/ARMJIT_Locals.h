@@ -26,6 +26,7 @@ constexpr unsigned LocalITCMSize = 28; // the ARM9's TCM layout, loaded once (Lo
 constexpr unsigned LocalDTCMMask = 29;
 constexpr unsigned LocalDTCMBase = 30;
 constexpr unsigned LocalCount = 30; // besides the parameter
+constexpr unsigned LocalI64 = 31;   // the one i64 local, after them: long multiplies
 
 constexpr unsigned OffR = offsetof(ARM, R);
 constexpr unsigned OffCycles = offsetof(ARM, Cycles);

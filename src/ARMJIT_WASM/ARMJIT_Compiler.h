@@ -72,7 +72,7 @@ enum : u8
     W_I32Add = 0x6A, W_I32Sub = 0x6B, W_I32Mul = 0x6C,
     W_I32And = 0x71, W_I32Or = 0x72, W_I32Xor = 0x73,
     W_I32Shl = 0x74, W_I32ShrS = 0x75, W_I32ShrU = 0x76, W_I32Rotr = 0x78,
-    W_I64Add = 0x7C, W_I64Sub = 0x7D, W_I64Mul = 0x7E, W_I64ShrS = 0x87, W_I64ShrU = 0x88,
+    W_I64Add = 0x7C, W_I64Sub = 0x7D, W_I64Mul = 0x7E, W_I64Or = 0x84, W_I64Shl = 0x86, W_I64ShrS = 0x87, W_I64ShrU = 0x88,
     W_I32WrapI64 = 0xA7, W_I64ExtendI32S = 0xAC, W_I64ExtendI32U = 0xAD,
 };
 
@@ -193,6 +193,17 @@ private:
     alignas(8) u64 BlockTransferData[16] {};
 
     void A_Comp_ALU();
+    void A_Comp_MUL();
+    void A_Comp_MRS();
+    void A_Comp_MSR();
+    void A_Comp_CLZ();
+    void A_Comp_MCR();
+    // the interpreter's handler for this instruction, called from inside the block with its registers
+    // in memory around the call (for a rare case of an otherwise native instruction)
+    void Comp_InterpretInPlace();
+    void Comp_AddCyclesNow_C();
+    void T_Comp_MUL();
+    void Comp_MulCycles7(int reg, bool signedBytes, s32 base);
     void A_Comp_BranchImm();
     void T_Comp_ShiftImm();
     void T_Comp_AddSub_();

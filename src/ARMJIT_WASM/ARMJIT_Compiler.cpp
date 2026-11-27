@@ -679,6 +679,8 @@ Compiler::CompileFunc Compiler::GetCompileFuncUnmasked() const
             return &Compiler::T_Comp_B;
         case ARMInstrInfo::tk_BL_LONG:
             return &Compiler::T_Comp_BL_Merged;
+        case ARMInstrInfo::tk_MUL_REG:
+            return &Compiler::T_Comp_MUL;
         default:
             return nullptr;
         }
@@ -711,6 +713,31 @@ Compiler::CompileFunc Compiler::GetCompileFuncUnmasked() const
     }
     switch (kind)
     {
+    case ARMInstrInfo::ak_CLZ:
+        return Num == 0 && (instr & 0xF) != 15 && rd != 15 ? &Compiler::A_Comp_CLZ : nullptr;
+    case ARMInstrInfo::ak_MCR:
+    {
+        // MCR p15, 0, Rd, c7, cm, op2 to a cache operation CP15Write ignores
+        const u32 cp = (instr >> 8) & 0xF, cn = (instr >> 16) & 0xF;
+        const u32 id = (cn << 8) | ((instr & 0xF) << 4) | ((instr >> 5) & 0x7);
+        if (Num != 0 || cp != 15 || cn != 7 || id == 0x704 || id == 0x782 || id == 0x750 || id == 0x751 || id == 0x752)
+            return nullptr;
+        return &Compiler::A_Comp_MCR;
+    }
+    case ARMInstrInfo::ak_MRS:
+        // the CPSR; an SPSR (by mode) stays with the interpreter
+        return (instr & (1 << 22)) || rd == 15 ? nullptr : &Compiler::A_Comp_MRS;
+    case ARMInstrInfo::ak_MSR_IMM: case ARMInstrInfo::ak_MSR_REG:
+        if ((instr & (1 << 22)) || (kind == ARMInstrInfo::ak_MSR_REG && (instr & 0xF) == 15))
+            return nullptr;
+        return &Compiler::A_Comp_MSR;
+    case ARMInstrInfo::ak_MUL: case ARMInstrInfo::ak_MLA:
+    case ARMInstrInfo::ak_UMULL: case ARMInstrInfo::ak_UMLAL:
+    case ARMInstrInfo::ak_SMULL: case ARMInstrInfo::ak_SMLAL:
+        // the PC as an operand is unpredictable: the interpreter's reading of it stays
+        if ((instr & 0xF) == 15 || ((instr >> 8) & 0xF) == 15 || rd == 15 || rn == 15)
+            return nullptr;
+        return &Compiler::A_Comp_MUL;
     case ARMInstrInfo::ak_B: case ARMInstrInfo::ak_BL: case ARMInstrInfo::ak_BLX_IMM:
         return &Compiler::A_Comp_BranchImm;
     case ARMInstrInfo::ak_LDM: case ARMInstrInfo::ak_STM:
@@ -735,12 +762,11 @@ bool Compiler::CanCompile(bool thumb, u16 kind) const
     // instruction (an instruction it turns down is interpreted, which reads and writes the
     // flags it should, so the front end's flag analysis stays right)
     if (thumb)
-    {
-        if (kind == ARMInstrInfo::tk_MUL_REG)
-            return false;
         return kind <= ARMInstrInfo::tk_BLX_REG || kind == ARMInstrInfo::tk_B || kind == ARMInstrInfo::tk_BL_LONG;
-    }
     return kind <= ARMInstrInfo::ak_CMN_IMM
+        || (kind >= ARMInstrInfo::ak_MUL && kind <= ARMInstrInfo::ak_SMLAL)
+        || kind == ARMInstrInfo::ak_MRS || kind == ARMInstrInfo::ak_MSR_IMM || kind == ARMInstrInfo::ak_MSR_REG
+        || kind == ARMInstrInfo::ak_CLZ || kind == ARMInstrInfo::ak_MCR
         || (kind >= ARMInstrInfo::ak_STR_REG_LSL && kind <= ARMInstrInfo::ak_STRH_POST_IMM)
         || (kind >= ARMInstrInfo::ak_LDRH_REG && kind <= ARMInstrInfo::ak_LDRSH_POST_IMM)
         || kind == ARMInstrInfo::ak_LDM || kind == ARMInstrInfo::ak_STM
@@ -949,9 +975,11 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     Section(module, 7, exports);
 
     WasmCode body;
-    body.U32(1); // one group of locals: LocalCount i32
+    body.U32(2); // the locals: LocalCount i32, then one i64 (LocalI64)
     body.U32(LocalCount);
     body.Byte(0x7F);
+    body.U32(1);
+    body.Byte(0x7E);
     body.Bytes.insert(body.Bytes.end(), Code.Bytes.begin(), Code.Bytes.end());
     WasmCode code;
     code.U32(1);
