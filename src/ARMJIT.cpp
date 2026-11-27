@@ -493,6 +493,17 @@ void ARMJIT::RetireJitBlock(JitBlock* block) noexcept
     }
     else
     {
+#if defined(__wasm__)
+        // Rebit: every retired block keeps its compiled module; overlays retire new code all session
+        // long, so the candidates are capped (one goes for each new one past the cap)
+        constexpr size_t MaxRestoreCandidates = 4096;
+        if (RestoreCandidates.size() >= MaxRestoreCandidates)
+        {
+            auto oldest = RestoreCandidates.begin();
+            delete oldest->second;
+            RestoreCandidates.erase(oldest);
+        }
+#endif
         RestoreCandidates[block->InstrHash] = block;
     }
 }

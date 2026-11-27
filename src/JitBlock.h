@@ -36,6 +36,13 @@ public:
         NumLiterals = numLiterals;
         Data.SetLength(numAddresses * 2 + numLiterals);
     }
+#if defined(JIT_ENABLED) && defined(__wasm__)
+    // Rebit's WebAssembly back end: a block owns its compiled module, released with the block
+    // (ARMJIT_WASM/ARMJIT_Compiler.cpp)
+    ~JitBlock();
+    JitBlock(const JitBlock&) = delete;
+    JitBlock& operator=(const JitBlock&) = delete;
+#endif
 
     u32 StartAddr;
     u32 StartAddrLocal;
@@ -44,7 +51,7 @@ public:
     u16 NumAddresses;
     u16 NumLiterals;
 
-    JitBlockEntry EntryPoint;
+    JitBlockEntry EntryPoint = nullptr;
 
     const u32* AddressRanges() const { return &Data[0]; }
     u32* AddressRanges() { return &Data[0]; }

@@ -25,7 +25,7 @@
 #include "types.h"
 
 #define SAVESTATE_MAJOR 14
-#define SAVESTATE_MINOR 0
+#define SAVESTATE_MINOR 1 // Rebit: 14.1 keeps a DS's 4 MB of main RAM (NDS::DoSavestate)
 
 // bitmask for the savestate config word
 enum

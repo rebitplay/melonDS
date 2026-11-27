@@ -21,7 +21,7 @@
 // table index. `imports` are function pointers (table indices) of the C++ functions the block
 // calls; the block imports them as e.f0, e.f1, ... and the memory as e.m.
 EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t* imports, int importCount), {
-    if (!Module.rebitJit) Module.rebitJit = { free: [], used: [], table: wasmExports["__indirect_function_table"] };
+    if (!Module.rebitJit) Module.rebitJit = { free: [], used: new Set(), table: wasmExports["__indirect_function_table"] };
     const jit = Module.rebitJit;
     const wasmTable = jit.table;
     const module = new WebAssembly.Module(HEAPU8.slice(bytes, bytes + length));
@@ -31,8 +31,17 @@ EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t*
     let index = jit.free.pop();
     if (index === undefined) index = wasmTable.grow(1);
     wasmTable.set(index, instance.exports.f);
-    jit.used.push(index);
+    jit.used.add(index);
     return index;
+});
+
+// Drops one block's function: its module can be collected and its table slot is reused.
+EM_JS(int, rebit_jit_release, (int index), {
+    const jit = Module.rebitJit;
+    if (!jit || !jit.used.delete(index)) return 0;
+    jit.table.set(index, null);
+    jit.free.push(index);
+    return 1;
 });
 
 // Drops every block function; their table slots are reused.
@@ -44,7 +53,7 @@ EM_JS(void, rebit_jit_reset, (), {
         wasmTable.set(index, null);
         jit.free.push(index);
     }
-    jit.used = [];
+    jit.used.clear();
 });
 
 extern "C" void ARM_Dispatch(melonDS::ARM* cpu, melonDS::JitBlockEntry entry)
@@ -77,6 +86,16 @@ const int RegisterCache<Compiler, int>::NativeRegsAvailable = 16;
 // After this many blocks the cache is reset, as the native back ends do when their code memory
 // runs low: each block keeps a compiled module alive.
 static constexpr u32 MaxInstalledBlocks = 24 * 1024;
+
+// Blocks with a live module (all compilers: the table is the module's); a deleted block releases its
+// module, so a long session no longer keeps every block it ever compiled until the cache is reset.
+static u32 LiveBlocks = 0;
+
+JitBlock::~JitBlock()
+{
+    if (EntryPoint && rebit_jit_release(static_cast<int>(reinterpret_cast<uintptr_t>(EntryPoint))) && LiveBlocks)
+        LiveBlocks--;
+}
 
 void WasmCode::U32(u32 v)
 {
@@ -161,6 +180,7 @@ void Compiler::Reset()
 {
     rebit_jit_reset();
     InstalledBlocks = 0;
+    LiveBlocks = 0;
 }
 
 void Compiler::LoadReg(int reg, int local)
@@ -241,7 +261,43 @@ u32 Compiler::ImportFunc(u32 pointer, u8 type)
 
 void Compiler::CallFunc(void (*func)(ARM*))
 {
-    Code.Call(ImportFunc(static_cast<u32>(reinterpret_cast<uintptr_t>(func)), Type_Void1));
+    EmitCall(ImportFunc(static_cast<u32>(reinterpret_cast<uintptr_t>(func)), Type_Void1));
+}
+
+// The block counts its cycles in a local and adds them to the CPU's before anything that may read or
+// change them (a call into C++, the block's exit): a load and a store per call, not per instruction.
+void Compiler::FlushCycles()
+{
+    Code.LocalGet(LocalCPU);
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(OffCycles);
+    Code.LocalGet(LocalCycles);
+    Code.Op(W_I32Add);
+    Code.I32Store(OffCycles);
+    Code.I32Const(0);
+    Code.LocalSet(LocalCycles);
+}
+
+void Compiler::EmitCall(u32 import)
+{
+    // the call's arguments are already on the operand stack; the flush leaves them there
+    FlushCycles();
+    Code.Call(import);
+}
+
+void Compiler::LoadTCM()
+{
+    if (Num != 0)
+        return;
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(offsetof(ARMv5, ITCMSize));
+    Code.LocalSet(LocalITCMSize);
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(offsetof(ARMv5, DTCMMask));
+    Code.LocalSet(LocalDTCMMask);
+    Code.LocalGet(LocalCPU);
+    Code.I32Load(offsetof(ARMv5, DTCMBase));
+    Code.LocalSet(LocalDTCMBase);
 }
 
 void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
@@ -253,6 +309,8 @@ void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
     Code.LocalGet(LocalCPU);
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
+    // and the TCM layout (MCR to CP15)
+    LoadTCM();
 }
 
 void Compiler::Comp_Condition(u32 cond)
@@ -271,12 +329,10 @@ void Compiler::Comp_AddCycles(u32 cycles)
 {
     if (!cycles)
         return;
-    Code.LocalGet(LocalCPU);
-    Code.LocalGet(LocalCPU);
-    Code.I32Load(OffCycles);
+    Code.LocalGet(LocalCycles);
     Code.I32Const(cycles);
     Code.Op(W_I32Add);
-    Code.I32Store(OffCycles);
+    Code.LocalSet(LocalCycles);
 }
 
 void Compiler::Comp_AddCycles_C(bool forceNonConstant)
@@ -328,6 +384,7 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
         Code.LocalGet(LocalCPSR);
         Code.I32Store(OffCPSR);
         Comp_AddCycles(ConstantCycles);
+        FlushCycles();
         Code.Return();
     }
 }
@@ -693,9 +750,9 @@ bool Compiler::CanCompile(bool thumb, u16 kind) const
 
 JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[], int instrsCount, bool hasMemoryInstr)
 {
-    if (InstalledBlocks >= MaxInstalledBlocks)
+    if (LiveBlocks >= MaxInstalledBlocks)
     {
-        Log(LogLevel::Debug, "WASM JIT: %u blocks, resetting the block cache\n", InstalledBlocks);
+        Log(LogLevel::Debug, "WASM JIT: %u live blocks, resetting the block cache\n", LiveBlocks);
         NDS.JIT.ResetBlockCache();
     }
 
@@ -711,6 +768,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     RegCache = RegisterCache<Compiler, int>(this, instrs, instrsCount);
 
     LoadCPSR();
+    LoadTCM();
 
     for (int i = 0; i < instrsCount; i++)
     {
@@ -839,6 +897,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     RegCache.Flush();
     SaveCPSR();
     Comp_AddCycles(ConstantCycles);
+    FlushCycles();
     Code.End();
 
     // the module: the function types, the memory and the called functions as imports, the
@@ -904,6 +963,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     const int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
     CompileMicroseconds += Platform::GetUSCount() - started;
     InstalledBlocks++;
+    LiveBlocks++;
     BlocksCompiled++;
     BytesEmitted += module.size();
     return AddEntryOffset(index);

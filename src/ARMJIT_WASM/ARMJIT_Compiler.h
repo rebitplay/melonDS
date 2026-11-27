@@ -132,6 +132,12 @@ private:
 
     u32 ImportFunc(u32 pointer, u8 type);
     void CallFunc(void (*func)(ARM*));
+    // a call into C++: the cycles the block has counted so far go to the CPU first (EmitCall)
+    void EmitCall(u32 import);
+    void FlushCycles();
+    // the ARM9's ITCM size and DTCM base and mask into locals (they change only through CP15
+    // writes, which the interpreter makes)
+    void LoadTCM();
 
     void LoadCPSR();
     void SaveCPSR();

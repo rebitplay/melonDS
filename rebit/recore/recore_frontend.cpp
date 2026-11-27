@@ -40,7 +40,7 @@
 #define EMSCRIPTEN_KEEPALIVE
 #endif
 
-namespace melonDS { extern u32 RebitJitNativeMask; } // diagnostics, ARMJIT_WASM
+namespace melonDS { extern u32 RebitJitNativeMask; extern s32 RebitMaxIterationCycles; } // diagnostics, ARMJIT_WASM
 using namespace melonDS;
 
 namespace
@@ -87,6 +87,20 @@ bool glActive = false;      // the GLRenderer runs
 retro_hw_render_callback hwRender {};
 GLuint presentReadFB = 0;
 bool jitStats = false;
+// what the last serialization saw (SaveToBuffer): stateEpoch moves whenever the emulator does
+u64 stateEpoch = 1;
+u64 stateBufferEpoch = 0;
+u32 stateBufferLength = 0;
+bool benchNullRenderer = false; // melonds_bench_null_renderer
+// Automatic speed (melonds_sync_cycles=auto, the default): melonDS syncs the ARM9 and the ARM7 every 64
+// system cycles, about 17,000 times a frame, which costs far more on WebAssembly than natively. While a
+// device cannot run a frame within the frame's time (a slow phone), the sync is relaxed a step (128,
+// 256, then 512 cycles: 5-10% less work a frame); when frames are fast again it steps back to exact.
+bool syncAuto = true;
+double syncFrameMs = 0;      // the frames' cost, smoothed
+int syncSlowFrames = 0;      // frames in a row over the slow threshold
+int syncFastFrames = 0;      // frames in a row under the fast threshold
+int syncSettleFrames = 0;    // frames left before the cost counts (after a load: the JIT compiles)
 bool jitBranchOptimizations = true;
 bool jitLiteralOptimizations = true;
 int jitMaxBlockSize = 32;
@@ -161,6 +175,14 @@ void ReadVariables()
         jitLiteralOptimizations = strcmp(value, "disabled") != 0;
     if (const char* value = GetVariable("melonds_jit_native"))
         melonDS::RebitJitNativeMask = strtoul(value, nullptr, 0);
+    if (const char* value = GetVariable("melonds_sync_cycles"))
+    {
+        syncAuto = strcmp(value, "auto") == 0;
+        if (!syncAuto)
+            melonDS::RebitMaxIterationCycles = atoi(value) >= 16 ? atoi(value) : 64;
+    }
+    if (const char* value = GetVariable("melonds_bench_null_renderer"))
+        benchNullRenderer = strcmp(value, "enabled") == 0;
     if (const char* value = GetVariable("melonds_jit_block_size"))
         jitMaxBlockSize = atoi(value) > 0 ? atoi(value) : 32;
 }
@@ -362,8 +384,36 @@ void Present()
     video_cb(frameBuffer, info.width, info.height, info.width * sizeof(u32));
 }
 
+// Draws nothing: what the emulation alone costs, for benchmarks (melonds_bench_null_renderer).
+class NullRenderer : public Renderer
+{
+public:
+    explicit NullRenderer(melonDS::GPU& gpu) : Renderer(gpu) {}
+    bool Init() override { return true; }
+    void Reset() override {}
+    void Stop() override {}
+    void SetRenderSettings(RendererSettings&) override {}
+    void DrawScanline(u32) override {}
+    void DrawSprites(u32) override {}
+    void Start3DRendering() override {}
+    void Finish3DRendering() override {}
+    void Restart3DRendering() override {}
+    void VBlank() override {}
+    void VBlankEnd() override {}
+    void AllocCapture(u32, u32, u32) override {}
+    void SyncVRAMCapture(u32, u32, u32, bool) override {}
+    bool GetFramebuffers(void** top, void** bottom) override
+    {
+        static u32 black[2][256 * 192] {};
+        *top = black[0];
+        *bottom = black[1];
+        return true;
+    }
+};
+
 void GLContextReset()
 {
+    rebitGlCacheReset();
     if (!nds)
         return;
     // The renderer masks colour per draw buffer; without OES_draw_buffers_indexed it would draw
@@ -549,6 +599,8 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
         {"melonds_jit_stats", "JIT statistics in the log every 60 frames (diagnostics); disabled|enabled"},
         {"melonds_jit_branch", "JIT branch following (diagnostics); enabled|disabled"},
         {"melonds_jit_literal", "JIT literal optimisation (diagnostics); enabled|disabled"},
+        {"melonds_sync_cycles", "System cycles between ARM9/ARM7 syncs: auto relaxes melonDS's 64 only while the device cannot keep full speed (diagnostics); auto|64|128|256|512"},
+        {"melonds_bench_null_renderer", "No rendering at all, for benchmarks of the emulation alone (diagnostics, read at load); disabled|enabled"},
         {"melonds_jit_block_size", "JIT maximum block size (diagnostics); 32|1|2|4|8|16"},
         {"melonds_jit_native", "JIT native groups (diagnostics: 1 ARM ALU, 2 ARM branch, 4 Thumb ALU, 8 Thumb branch, 16 memory, 32 register branches, 0x10000 idle loops); 0xffffffff|0|0x1|0x2|0x3|0x4|0x5|0x6|0x7|0x8|0x9|0xa|0xb|0xc|0xd|0xe|0xf|0x10|0x11|0x12|0x13|0x14|0x15|0x16|0x17|0x18|0x19|0x1a|0x1b|0x1c|0x1d|0x1e|0x1f|0x20|0x21|0x22|0x23|0x24|0x25|0x26|0x27|0x28|0x29|0x2a|0x2b|0x2c|0x2d|0x2e|0x2f|0x30|0x31|0x32|0x33|0x34|0x35|0x36|0x37|0x38|0x39|0x3a|0x3b|0x3c|0x3d|0x3e|0x3f|0x10000|0x10001|0x10002|0x10003|0x10004|0x10005|0x10006|0x10007|0x10008|0x10009|0x1000a|0x1000b|0x1000c|0x1000d|0x1000e|0x1000f|0x10010|0x10011|0x10012|0x10013|0x10014|0x10015|0x10016|0x10017|0x10018|0x10019|0x1001a|0x1001b|0x1001c|0x1001d|0x1001e|0x1001f|0x10020|0x10021|0x10022|0x10023|0x10024|0x10025|0x10026|0x10027|0x10028|0x10029|0x1002a|0x1002b|0x1002c|0x1002d|0x1002e|0x1002f|0x10030|0x10031|0x10032|0x10033|0x10034|0x10035|0x10036|0x10037|0x10038|0x10039|0x1003a|0x1003b|0x1003c|0x1003d|0x1003e|0x1003f"},
         {"melonds_opengl_renderer", "OpenGL renderer (WebGL2, read at load); disabled|enabled"},
@@ -603,8 +655,59 @@ RETRO_API void retro_get_system_av_info(retro_system_av_info* info)
 
 RETRO_API void retro_set_controller_port_device(unsigned, unsigned) {}
 
+// One step per sustained change: slower after 2 s over 13.5 ms a frame (a 60 fps frame is 16.7 ms and
+// the page needs the rest), exact again after 10 s under 7 ms at the current step.
+static void AdaptSync(double ms)
+{
+    if (syncSettleFrames > 0)
+    {
+        syncSettleFrames--;
+        return;
+    }
+    syncFrameMs = syncFrameMs == 0 ? ms : syncFrameMs + (ms - syncFrameMs) * 0.05;
+    s32& cycles = melonDS::RebitMaxIterationCycles;
+    if (syncFrameMs > 13.5)
+    {
+        syncFastFrames = 0;
+        if (++syncSlowFrames >= 120 && cycles < 512)
+        {
+            cycles *= 2;
+            syncSlowFrames = 0;
+            syncSettleFrames = 60;
+            syncFrameMs = 0;
+            Log(RETRO_LOG_INFO, "melonDS: %.1f ms a frame, CPU sync every %d cycles\n", ms, cycles);
+        }
+    }
+    else if (syncFrameMs < 7.0)
+    {
+        syncSlowFrames = 0;
+        if (++syncFastFrames >= 600 && cycles > 64)
+        {
+            cycles /= 2;
+            syncFastFrames = 0;
+            syncSettleFrames = 60;
+            syncFrameMs = 0;
+            Log(RETRO_LOG_INFO, "melonDS: %.1f ms a frame, CPU sync every %d cycles\n", ms, cycles);
+        }
+    }
+    else
+    {
+        syncSlowFrames = 0;
+        syncFastFrames = 0;
+    }
+}
+
+static void SettleSync()
+{
+    syncSettleFrames = 300;
+    syncSlowFrames = syncFastFrames = 0;
+    syncFrameMs = 0;
+}
+
 RETRO_API void retro_reset(void)
 {
+    stateEpoch++;
+    SettleSync();
     if (!nds)
         return;
     FlushSave(true);
@@ -615,6 +718,9 @@ RETRO_API void retro_run(void)
 {
     if (!nds)
         return;
+    // the frontend draws with the shared context between frames: the GL cache starts over
+    if (glActive)
+        rebitGlCacheReset();
     bool updated = false;
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
     {
@@ -634,8 +740,12 @@ RETRO_API void retro_run(void)
     // a frame the frontend will not show (fast-forward) is not presented
     int avEnable = 3;
     const bool showVideo = !environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &avEnable) || (avEnable & 1);
+    const double runStarted = syncAuto ? emscripten_get_now() : 0;
     nds->RunFrame();
+    if (syncAuto)
+        AdaptSync(emscripten_get_now() - runStarted);
     framesRun++;
+    stateEpoch++;
 #ifdef JIT_ENABLED
     if (jitStats && framesRun % 60 == 0)
     {
@@ -688,6 +798,10 @@ static void ConfigureWfcAccessPoint(Firmware& firmware)
 
 RETRO_API bool retro_load_game(const retro_game_info* game)
 {
+    stateEpoch++;
+    SettleSync();
+    if (syncAuto)
+        melonDS::RebitMaxIterationCycles = 64;
     if (!game || !game->data || !game->size)
         return false;
 
@@ -736,13 +850,15 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
     }
 
     nds = std::make_unique<NDS>(std::move(args));
-    nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
     glActive = false;
-    if (glWanted && !RequestGL())
-        Log(RETRO_LOG_WARN, "melonDS: no WebGL2 context for the OpenGL renderer; software rendering\n");
-    glActive = false;
-    if (glWanted && !RequestGL())
-        Log(RETRO_LOG_WARN, "melonDS: no WebGL2 context for the OpenGL renderer; software rendering\n");
+    if (benchNullRenderer)
+        nds->SetRenderer(std::make_unique<NullRenderer>(nds->GPU));
+    else
+    {
+        nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
+        if (glWanted && !RequestGL())
+            Log(RETRO_LOG_WARN, "melonDS: no WebGL2 context for the OpenGL renderer; software rendering\n");
+    }
     RendererSettings settings {1, false, false, false};
     nds->GetRenderer().SetRenderSettings(settings);
 
@@ -775,6 +891,7 @@ RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t)
 
 RETRO_API void retro_unload_game(void)
 {
+    stateEpoch++;
     FlushSave(true);
     nds.reset();
     rebit::wfc::DeInit();
@@ -785,8 +902,21 @@ RETRO_API unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 // A state is written into one buffer kept for the session (melonDS's own Savestate would allocate
 // 32 MB each time); it grows if a state ever outgrows it.
 static std::vector<u8> stateBuffer;
+// The last serialization stays valid until the emulator moves (a frame, a load, a reset, a cheat):
+// Recore asks for the size twice and then for the state, three serializations of a 6.9 MB DS state
+// per save state otherwise (recore_state_size, then recore_state_save's size and state).
+static u32 SerializeToBuffer();
 
 static u32 SaveToBuffer()
+{
+    if (stateBufferEpoch == stateEpoch && stateBufferLength)
+        return stateBufferLength;
+    stateBufferLength = SerializeToBuffer();
+    stateBufferEpoch = stateBufferLength ? stateEpoch : 0;
+    return stateBufferLength;
+}
+
+static u32 SerializeToBuffer()
 {
     if (stateBuffer.empty())
         stateBuffer.resize(24 * 1024 * 1024);
@@ -833,6 +963,8 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
     Savestate state(const_cast<void*>(data), length, false);
     if (state.Error)
         return false;
+    stateEpoch++;
+    SettleSync();
     return nds->DoSavestate(&state) && !state.Error;
 }
 
@@ -857,6 +989,7 @@ RETRO_API void retro_cheat_reset(void)
 
 RETRO_API void retro_cheat_set(unsigned, bool enabled, const char* code)
 {
+    stateEpoch++;
     if (!nds || !enabled || !code)
         return;
     ARCode cheat {};

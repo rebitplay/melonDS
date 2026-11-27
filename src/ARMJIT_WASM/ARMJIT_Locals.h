@@ -21,7 +21,11 @@ constexpr unsigned LocalV = 23;    // overflow, 0 or 1
 constexpr unsigned LocalT = 24;    // shift amounts, addresses
 constexpr unsigned LocalT2 = 25;
 constexpr unsigned LocalT3 = 26;
-constexpr unsigned LocalCount = 26; // besides the parameter
+constexpr unsigned LocalCycles = 27;   // cycles not yet added to the CPU's (FlushCycles)
+constexpr unsigned LocalITCMSize = 28; // the ARM9's TCM layout, loaded once (LoadTCM)
+constexpr unsigned LocalDTCMMask = 29;
+constexpr unsigned LocalDTCMBase = 30;
+constexpr unsigned LocalCount = 30; // besides the parameter
 
 constexpr unsigned OffR = offsetof(ARM, R);
 constexpr unsigned OffCycles = offsetof(ARM, Cycles);

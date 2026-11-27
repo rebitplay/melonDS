@@ -1,6 +1,8 @@
 // See rebit_gl.h.
 #include "rebit_gl.h"
 
+#include <cstdlib>
+
 #include <vector>
 
 #include <emscripten.h>
@@ -89,3 +91,65 @@ void rebitReadPixels1555(GLint x, GLint y, GLsizei width, GLsizei height, void* 
         out[i] = (p[0] >> 3) | ((p[1] >> 3) << 5) | ((p[2] >> 3) << 10) | ((p[3] >= 128) << 15);
     }
 }
+
+#ifndef REBIT_GL_NO_CACHE
+RebitGlCache rebitGl {};
+
+void rebitGlCacheReset()
+{
+    rebitGl.ActiveUnit = -1;
+    for (auto& unit : rebitGl.Textures)
+        unit[0] = unit[1] = RebitGlCache::Unknown;
+    for (GLuint i = 0; i < rebitGl.ParamsLength; i++)
+        rebitGl.Params[i] = {-1, -1, -1, -1};
+    rebitGl.StencilFunc[0] = rebitGl.StencilOp[0] = -1;
+    rebitGl.StencilMask = rebitGl.DepthFunc = rebitGl.DepthMask = -1;
+    for (GLint& enabled : rebitGl.Enabled)
+        enabled = -1;
+    rebitGl.Program = rebitGl.VertexArray = RebitGlCache::Unknown;
+    rebitGl.DrawFramebuffer = rebitGl.ReadFramebuffer = rebitGl.ArrayBuffer = RebitGlCache::Unknown;
+}
+
+RebitGlTexParams* rebitGlTexParams(GLuint texture)
+{
+    if (texture >= rebitGl.ParamsLength)
+    {
+        if (texture >= 1u << 20)
+            return nullptr;
+        GLuint length = rebitGl.ParamsLength ? rebitGl.ParamsLength : 256;
+        while (length <= texture)
+            length *= 2;
+        auto* grown = static_cast<RebitGlTexParams*>(realloc(rebitGl.Params, length * sizeof(RebitGlTexParams)));
+        if (!grown)
+            return nullptr;
+        for (GLuint i = rebitGl.ParamsLength; i < length; i++)
+            grown[i] = {-1, -1, -1, -1};
+        rebitGl.Params = grown;
+        rebitGl.ParamsLength = length;
+    }
+    return &rebitGl.Params[texture];
+}
+
+void rebitGlGenTextures(GLsizei n, GLuint* textures)
+{
+    (glGenTextures)(n, textures);
+    for (GLsizei i = 0; i < n; i++)
+        if (textures[i] < rebitGl.ParamsLength)
+            rebitGl.Params[textures[i]] = {-1, -1, -1, -1};
+}
+
+void rebitGlDeleteTextures(GLsizei n, const GLuint* textures)
+{
+    for (GLsizei i = 0; i < n; i++)
+    {
+        if (textures[i] < rebitGl.ParamsLength)
+            rebitGl.Params[textures[i]] = {-1, -1, -1, -1};
+        // GL unbinds a deleted texture from every unit
+        for (auto& unit : rebitGl.Textures)
+            for (GLuint& bound : unit)
+                if (bound == textures[i])
+                    bound = 0;
+    }
+    (glDeleteTextures)(n, textures);
+}
+#endif

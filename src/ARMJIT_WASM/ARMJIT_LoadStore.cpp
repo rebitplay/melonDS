@@ -255,13 +255,13 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
             static const u32 funcs[3] = {Pointer(&SlowRead9<u32, 0>), Pointer(&SlowRead9<u16, 0>), Pointer(&SlowRead9<u8, 0>)};
             Code.LocalGet(LocalT);
             Code.LocalGet(LocalCPU);
-            Code.Call(ImportFunc(funcs[sizeIndex], Type_I32_2));
+            EmitCall(ImportFunc(funcs[sizeIndex], Type_I32_2));
         }
         else
         {
             static const u32 funcs[3] = {Pointer(&SlowRead7<u32, 0>), Pointer(&SlowRead7<u16, 0>), Pointer(&SlowRead7<u8, 0>)};
             Code.LocalGet(LocalT);
-            Code.Call(ImportFunc(funcs[sizeIndex], Type_I32_1));
+            EmitCall(ImportFunc(funcs[sizeIndex], Type_I32_1));
         }
         if (signExtend && size < 32)
         {
@@ -277,18 +277,15 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         ARMv5* cpu9 = (ARMv5*)CurCPU;
         // ITCM first (slow), then DTCM, then main RAM
         Code.LocalGet(LocalT);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, ITCMSize));
+        Code.LocalGet(LocalITCMSize);
         Code.Op(W_I32LtU);
         Code.IfI32();
         slow();
         Code.Else();
         Code.LocalGet(LocalT);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, DTCMMask));
+        Code.LocalGet(LocalDTCMMask);
         Code.Op(W_I32And);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, DTCMBase));
+        Code.LocalGet(LocalDTCMBase);
         Code.Op(W_I32Eq);
         Code.IfI32();
         HostAddress(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
@@ -345,14 +342,14 @@ void Compiler::Comp_MemWrite(int size)
             Code.LocalGet(LocalT);
             Code.LocalGet(LocalCPU);
             Code.LocalGet(LocalT2);
-            Code.Call(ImportFunc(funcs[sizeIndex], Type_Void3));
+            EmitCall(ImportFunc(funcs[sizeIndex], Type_Void3));
         }
         else
         {
             static const u32 funcs[3] = {Pointer(&SlowWrite7<u32, 0>), Pointer(&SlowWrite7<u16, 0>), Pointer(&SlowWrite7<u8, 0>)};
             Code.LocalGet(LocalT);
             Code.LocalGet(LocalT2);
-            Code.Call(ImportFunc(funcs[sizeIndex], Type_Void2));
+            EmitCall(ImportFunc(funcs[sizeIndex], Type_Void2));
         }
     };
 
@@ -360,18 +357,15 @@ void Compiler::Comp_MemWrite(int size)
     {
         ARMv5* cpu9 = (ARMv5*)CurCPU;
         Code.LocalGet(LocalT);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, ITCMSize));
+        Code.LocalGet(LocalITCMSize);
         Code.Op(W_I32LtU);
         Code.If();
         slow();
         Code.Else();
         Code.LocalGet(LocalT);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, DTCMMask));
+        Code.LocalGet(LocalDTCMMask);
         Code.Op(W_I32And);
-        Code.LocalGet(LocalCPU);
-        Code.I32Load(offsetof(ARMv5, DTCMBase));
+        Code.LocalGet(LocalDTCMBase);
         Code.Op(W_I32Eq);
         Code.If();
         HostAddress(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
@@ -561,15 +555,12 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
         {
         case 0:
             Code.LocalGet(LocalT3);
-            Code.LocalGet(LocalCPU);
-            Code.I32Load(offsetof(ARMv5, ITCMSize));
+            Code.LocalGet(LocalITCMSize);
             Code.Op(W_I32GeU);
             Code.LocalGet(LocalT3);
-            Code.LocalGet(LocalCPU);
-            Code.I32Load(offsetof(ARMv5, DTCMMask));
+            Code.LocalGet(LocalDTCMMask);
             Code.Op(W_I32And);
-            Code.LocalGet(LocalCPU);
-            Code.I32Load(offsetof(ARMv5, DTCMBase));
+            Code.LocalGet(LocalDTCMBase);
             Code.Op(W_I32Eq);
             Code.Op(W_I32And);
             break;
@@ -582,27 +573,22 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
             if (Num == 0)
             {
                 Code.LocalGet(LocalT3);
-                Code.LocalGet(LocalCPU);
-                Code.I32Load(offsetof(ARMv5, ITCMSize));
+                Code.LocalGet(LocalITCMSize);
                 Code.Op(W_I32GeU);
                 Code.Op(W_I32And);
                 // not in the DTCM (which may sit over main RAM)
                 Code.LocalGet(LocalT3);
-                Code.LocalGet(LocalCPU);
-                Code.I32Load(offsetof(ARMv5, DTCMMask));
+                Code.LocalGet(LocalDTCMMask);
                 Code.Op(W_I32And);
-                Code.LocalGet(LocalCPU);
-                Code.I32Load(offsetof(ARMv5, DTCMBase));
+                Code.LocalGet(LocalDTCMBase);
                 Code.Op(W_I32Ne);
                 Code.Op(W_I32And);
                 Code.LocalGet(LocalT3);
                 Code.I32Const(span);
                 Code.Op(W_I32Add);
-                Code.LocalGet(LocalCPU);
-                Code.I32Load(offsetof(ARMv5, DTCMMask));
+                Code.LocalGet(LocalDTCMMask);
                 Code.Op(W_I32And);
-                Code.LocalGet(LocalCPU);
-                Code.I32Load(offsetof(ARMv5, DTCMBase));
+                Code.LocalGet(LocalDTCMBase);
                 Code.Op(W_I32Ne);
                 Code.Op(W_I32And);
             }
@@ -709,11 +695,11 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
     if (Num == 0)
     {
         Code.LocalGet(LocalCPU);
-        Code.Call(ImportFunc(store ? Pointer(&SlowBlockTransfer9<true, 0>) : Pointer(&SlowBlockTransfer9<false, 0>), Type_Void4));
+        EmitCall(ImportFunc(store ? Pointer(&SlowBlockTransfer9<true, 0>) : Pointer(&SlowBlockTransfer9<false, 0>), Type_Void4));
     }
     else
     {
-        Code.Call(ImportFunc(store ? Pointer(&SlowBlockTransfer7<true, 0>) : Pointer(&SlowBlockTransfer7<false, 0>), Type_Void3));
+        EmitCall(ImportFunc(store ? Pointer(&SlowBlockTransfer7<true, 0>) : Pointer(&SlowBlockTransfer7<false, 0>), Type_Void3));
     }
 
     if (!store)
@@ -750,7 +736,7 @@ void Compiler::Comp_JumpToReg(bool restoreCPSR)
     Code.LocalGet(LocalCPU);
     Code.LocalGet(LocalA);
     Code.I32Const(restoreCPSR ? 1 : 0);
-    Code.Call(ImportFunc(Num == 0 ? Pointer(&JumpTo9) : Pointer(&JumpTo7), Type_Void3));
+    EmitCall(ImportFunc(Num == 0 ? Pointer(&JumpTo9) : Pointer(&JumpTo7), Type_Void3));
     LoadCPSR();
 }
 

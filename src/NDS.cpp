@@ -49,7 +49,9 @@ namespace melonDS
 {
 using namespace Platform;
 
-const s32 kMaxIterationCycles = 64;
+// Rebit: how far the system may run between CPU syncs (melonds_sync_cycles; melonDS's own 64 by default)
+s32 RebitMaxIterationCycles = 64;
+#define kMaxIterationCycles RebitMaxIterationCycles
 const s32 kIterationCycleMargin = 8;
 
 // timing notes
@@ -648,7 +650,11 @@ bool NDS::DoSavestate(Savestate* file)
         }
     }
 
-    file->VarArray(MainRAM, MainRAMMaxSize);
+    // Rebit (savestate 14.1): a DS keeps only its 4 MB of main RAM, not the DSi-sized 16 MB array, so a
+    // state is 7.5 MB, not 19.5 MB; 14.0 states (the whole array) still load
+    const u32 mainRAMLength = ConsoleType == 0 && (file->Saving || file->IsAtLeastVersion(14, 1))
+        ? MainRAMMask + 1 : MainRAMMaxSize;
+    file->VarArray(MainRAM, mainRAMLength);
     file->VarArray(SharedWRAM, SharedWRAMSize);
     file->VarArray(ARM7WRAM, ARM7WRAMSize);
 
