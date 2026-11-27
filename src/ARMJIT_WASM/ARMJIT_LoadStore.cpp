@@ -32,12 +32,12 @@ enum
 
 void JumpTo9(ARMv5* cpu, u32 addr, u32 restoreCPSR)
 {
-    cpu->JumpTo(addr, restoreCPSR);
+    cpu->JumpToJIT(addr, restoreCPSR);
 }
 
 void JumpTo7(ARMv4* cpu, u32 addr, u32 restoreCPSR)
 {
-    cpu->JumpTo(addr, restoreCPSR);
+    cpu->JumpToJIT(addr, restoreCPSR);
 }
 
 template <typename F>

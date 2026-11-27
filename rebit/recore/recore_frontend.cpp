@@ -40,7 +40,7 @@
 #define EMSCRIPTEN_KEEPALIVE
 #endif
 
-namespace melonDS { extern u32 RebitJitNativeMask; extern s32 RebitMaxIterationCycles; } // diagnostics, ARMJIT_WASM
+namespace melonDS { extern u32 RebitJitNativeMask; extern s32 RebitMaxIterationCycles; extern u32 RebitJitColdRuns; } // diagnostics, ARMJIT_WASM
 using namespace melonDS;
 
 namespace
@@ -175,6 +175,8 @@ void ReadVariables()
         jitLiteralOptimizations = strcmp(value, "disabled") != 0;
     if (const char* value = GetVariable("melonds_jit_native"))
         melonDS::RebitJitNativeMask = strtoul(value, nullptr, 0);
+    if (const char* value = GetVariable("melonds_jit_cold_runs"))
+        melonDS::RebitJitColdRuns = atoi(value) > 0 ? atoi(value) : 4;
     if (const char* value = GetVariable("melonds_sync_cycles"))
     {
         syncAuto = strcmp(value, "auto") == 0;
@@ -602,6 +604,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
         {"melonds_sync_cycles", "System cycles between ARM9/ARM7 syncs: auto relaxes melonDS's 64 only while the device cannot keep full speed (diagnostics); auto|64|128|256|512"},
         {"melonds_bench_null_renderer", "No rendering at all, for benchmarks of the emulation alone (diagnostics, read at load); disabled|enabled"},
         {"melonds_jit_block_size", "JIT maximum block size (diagnostics); 32|1|2|4|8|16"},
+        {"melonds_jit_cold_runs", "Interpreted runs before a JIT block compiles (diagnostics); 4|1|2|3|6|8|16|32"},
         {"melonds_jit_native", "JIT native groups (diagnostics: 1 ARM ALU, 2 ARM branch, 4 Thumb ALU, 8 Thumb branch, 16 memory, 32 register branches, 0x10000 idle loops); 0xffffffff|0|0x1|0x2|0x3|0x4|0x5|0x6|0x7|0x8|0x9|0xa|0xb|0xc|0xd|0xe|0xf|0x10|0x11|0x12|0x13|0x14|0x15|0x16|0x17|0x18|0x19|0x1a|0x1b|0x1c|0x1d|0x1e|0x1f|0x20|0x21|0x22|0x23|0x24|0x25|0x26|0x27|0x28|0x29|0x2a|0x2b|0x2c|0x2d|0x2e|0x2f|0x30|0x31|0x32|0x33|0x34|0x35|0x36|0x37|0x38|0x39|0x3a|0x3b|0x3c|0x3d|0x3e|0x3f|0x10000|0x10001|0x10002|0x10003|0x10004|0x10005|0x10006|0x10007|0x10008|0x10009|0x1000a|0x1000b|0x1000c|0x1000d|0x1000e|0x1000f|0x10010|0x10011|0x10012|0x10013|0x10014|0x10015|0x10016|0x10017|0x10018|0x10019|0x1001a|0x1001b|0x1001c|0x1001d|0x1001e|0x1001f|0x10020|0x10021|0x10022|0x10023|0x10024|0x10025|0x10026|0x10027|0x10028|0x10029|0x1002a|0x1002b|0x1002c|0x1002d|0x1002e|0x1002f|0x10030|0x10031|0x10032|0x10033|0x10034|0x10035|0x10036|0x10037|0x10038|0x10039|0x1003a|0x1003b|0x1003c|0x1003d|0x1003e|0x1003f"},
         {"melonds_opengl_renderer", "OpenGL renderer (WebGL2, read at load); disabled|enabled"},
         {nullptr, nullptr},

@@ -815,6 +815,75 @@ u32 ARMv5::CodeRead32(u32 addr, bool branch)
 }
 
 
+// The JIT never reads the pipeline a jump fills: its blocks compile from FillPipeline, states save
+// from it and branch following in the front end goes through JumpTo. Its register branches (BX, POP
+// {pc}, LDM pc, ...) only need what JumpTo leaves for the cycles: the same code cycles per fetch
+// (CodeRead32's timing without the read), the code region and the mode.
+void ARMv5::JumpToJIT(u32 addr, bool restorecpsr)
+{
+    if (restorecpsr)
+    {
+        RestoreCPSR();
+
+        if (CPSR & 0x20)    addr |= 0x1;
+        else                addr &= ~0x1;
+    }
+
+    u32 oldregion = R[15] >> 24;
+    u32 newregion = addr >> 24;
+
+    RegionCodeCycles = MemTimings[addr >> 12][0];
+
+    auto fetch = [this](u32 at, bool branch)
+    {
+        if (at < ITCMSize)
+            CodeCycles = 1;
+        else if ((CodeCycles = RegionCodeCycles) == 0xFF)
+            CodeCycles = (branch || !(at & 0x1F)) ? kCodeCacheTiming : 1;
+        Cycles += CodeCycles;
+    };
+
+    if (addr & 0x1)
+    {
+        addr &= ~0x1;
+        R[15] = addr+2;
+
+        if (newregion != oldregion) SetupCodeMem(addr);
+
+        if (addr & 0x2)
+        {
+            fetch(addr-2, true);
+            fetch(addr+2, false);
+        }
+        else
+        {
+            fetch(addr, true);
+        }
+
+        CPSR |= 0x20;
+    }
+    else
+    {
+        addr &= ~0x3;
+        R[15] = addr+4;
+
+        if (newregion != oldregion) SetupCodeMem(addr);
+
+        fetch(addr, true);
+        fetch(addr+4, false);
+
+        CPSR &= ~0x20;
+    }
+
+    if (!(PU_Map[addr>>12] & 0x04))
+    {
+        PrefetchAbort();
+        return;
+    }
+
+    NDS.MonitorARM9Jump(addr);
+}
+
 void ARMv5::DataRead8(u32 addr, u32* val)
 {
     if (!(PU_Map[addr>>12] & 0x01))

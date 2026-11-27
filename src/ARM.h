@@ -244,6 +244,8 @@ public:
     void FillPipeline() override;
 
     void JumpTo(u32 addr, bool restorecpsr = false) override;
+    // the JIT's register branches: JumpTo's cycles, region and mode without the pipeline refill
+    void JumpToJIT(u32 addr, bool restorecpsr);
 
     void PrefetchAbort();
     void DataAbort();
@@ -388,6 +390,8 @@ public:
     void FillPipeline() override;
 
     void JumpTo(u32 addr, bool restorecpsr = false) override;
+    // the JIT's register branches: JumpTo's cycles, region and mode without the pipeline refill
+    void JumpToJIT(u32 addr, bool restorecpsr);
 
     template <CPUExecuteMode mode>
     void Execute();

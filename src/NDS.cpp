@@ -523,6 +523,7 @@ void NDS::Reset()
     TimerCheckMask[1] = 0;
     TimerTimestamp[0] = 0;
     TimerTimestamp[1] = 0;
+    TimerDue[0] = TimerDue[1] = 0;
 
     for (i = 0; i < 8; i++) DMAs[i].Reset();
     memset(DMA9Fill, 0, 4*4);
@@ -536,6 +537,7 @@ void NDS::Reset()
         evt.Param = 0;
     }
     SchedListMask = 0;
+    SchedMinDirty = true;
 
     KeyInput = 0x007F03FF;
     KeyCnt[0] = 0;
@@ -690,6 +692,12 @@ bool NDS::DoSavestate(Savestate* file)
 
     file->Var32(&CPUStop);
 
+    // the counters as the slices left them (RunTimers may have put them off)
+    if (file->Saving)
+    {
+        SyncTimers(0);
+        SyncTimers(1);
+    }
     for (int i = 0; i < 8; i++)
     {
         Timer* timer = &Timers[i];
@@ -701,6 +709,7 @@ bool NDS::DoSavestate(Savestate* file)
     }
     file->VarArray(TimerCheckMask, 2*sizeof(u8));
     file->VarArray(TimerTimestamp, 2*sizeof(u64));
+    TimerDue[0] = TimerDue[1] = 0;
 
     file->VarArray(DMA9Fill, 4*sizeof(u32));
 
@@ -713,6 +722,7 @@ bool NDS::DoSavestate(Savestate* file)
         file->Var32(&evt.Param);
     }
     file->Var32(&SchedListMask);
+    SchedMinDirty = true;
     file->Var64(&ARM9Timestamp);
     file->Var64(&ARM9Target);
     file->Var64(&ARM7Timestamp);
@@ -821,20 +831,26 @@ void NDS::SetARM9BIOS(const std::array<u8, ARM9BIOSSize>& bios) noexcept
 
 u64 NDS::NextTarget()
 {
-    u64 minEvent = UINT64_MAX;
-
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
+    if (SchedMinDirty)
     {
-        if (!mask) break;
-        if (mask & 0x1)
-        {
-            if (SchedList[i].Timestamp < minEvent)
-                minEvent = SchedList[i].Timestamp;
-        }
+        u64 minEvent = UINT64_MAX;
 
-        mask >>= 1;
+        u32 mask = SchedListMask;
+        for (int i = 0; i < Event_MAX; i++)
+        {
+            if (!mask) break;
+            if (mask & 0x1)
+            {
+                if (SchedList[i].Timestamp < minEvent)
+                    minEvent = SchedList[i].Timestamp;
+            }
+
+            mask >>= 1;
+        }
+        SchedMin = minEvent;
+        SchedMinDirty = false;
     }
+    const u64 minEvent = SchedMin;
 
     u64 max = SysTimestamp + kMaxIterationCycles;
 
@@ -847,6 +863,10 @@ u64 NDS::NextTarget()
 void NDS::RunSystem(u64 timestamp)
 {
     SysTimestamp = timestamp;
+    // most slices end before the next event: nothing to run
+    if (!SchedMinDirty && SchedMin > SysTimestamp)
+        return;
+    SchedMinDirty = true;
 
     u32 mask = SchedListMask;
     for (int i = 0; i < Event_MAX; i++)
@@ -926,6 +946,7 @@ void NDS::RunSystemSleep(u64 timestamp)
 
         mask >>= 1;
     }
+    SchedMinDirty = true;
 }
 
 template <CPUExecuteMode cpuMode>
@@ -949,6 +970,10 @@ u32 NDS::RunFrame()
             // we still need to run the RTC during this mode
             // we also keep outputting audio, so that frontends using audio sync don't skyrocket to 1000+FPS
 
+            // the timers stop here: the cycles they were owed until now count first
+            SyncTimers(0);
+            SyncTimers(1);
+
             while (Running && (SysTimestamp < frametarget))
             {
                 u64 target = NextTargetSleep();
@@ -959,6 +984,7 @@ u32 NDS::RunFrame()
                 ARM7Timestamp = target;
                 TimerTimestamp[0] = target;
                 TimerTimestamp[1] = target;
+                TimerDue[0] = TimerDue[1] = 0;
                 GPU.GPU3D.Timestamp = target;
                 RunSystemSleep(target);
 
@@ -1158,12 +1184,16 @@ void NDS::ScheduleEvent(u32 id, bool periodic, s32 delay, u32 funcid, u32 param)
     evt.Param = param;
 
     SchedListMask |= (1<<id);
+    if (evt.Timestamp < SchedMin)
+        SchedMin = evt.Timestamp;
 
     Reschedule(evt.Timestamp);
 }
 
 void NDS::CancelEvent(u32 id)
 {
+    if (SchedListMask & (1<<id))
+        SchedMinDirty = true;
     SchedListMask &= ~(1<<id);
 }
 
@@ -1700,29 +1730,50 @@ void NDS::RunTimer(u32 tid, s32 cycles)
     }
 }
 
+// Timers only count between overflows, so adding a run of slices' cycles at once gives the same
+// counters as adding them slice by slice: RunTimers waits until a timer can overflow, at the same call
+// that would have seen the overflow before. Reads, writes and savestates sync first.
 void NDS::RunTimers(u32 cpu)
 {
-    u32 timermask = TimerCheckMask[cpu];
-    s32 cycles;
+    const u64 now = cpu == 0 ? ARM9Timestamp >> ARM9ClockShift : ARM7Timestamp;
+    if (now < TimerDue[cpu])
+        return;
+    SyncTimers(cpu);
+}
 
-    if (cpu == 0)
-        cycles = (ARM9Timestamp >> ARM9ClockShift) - TimerTimestamp[0];
-    else
-        cycles = ARM7Timestamp - TimerTimestamp[1];
+void NDS::SyncTimers(u32 cpu)
+{
+    u32 timermask = TimerCheckMask[cpu];
+    const u64 now = cpu == 0 ? ARM9Timestamp >> ARM9ClockShift : ARM7Timestamp;
+    // with no timer running the gap can be long (nothing counts it); with one it ends by its next overflow
+    const s32 cycles = (s32)(now - TimerTimestamp[cpu]);
 
     if (timermask & 0x1) RunTimer((cpu<<2)+0, cycles);
     if (timermask & 0x2) RunTimer((cpu<<2)+1, cycles);
     if (timermask & 0x4) RunTimer((cpu<<2)+2, cycles);
     if (timermask & 0x8) RunTimer((cpu<<2)+3, cycles);
 
-    TimerTimestamp[cpu] += cycles;
+    TimerTimestamp[cpu] = now;
+
+    u64 due = UINT64_MAX;
+    for (u32 i = 0; i < 4; i++)
+    {
+        if (!(TimerCheckMask[cpu] & (1 << i)))
+            continue;
+        const Timer& timer = Timers[(cpu << 2) + i];
+        // the first whole cycle count that carries the counter past bit 26
+        const u64 left = (((u64)1 << 26) - timer.Counter + ((u64)1 << timer.CycleShift) - 1) >> timer.CycleShift;
+        if (TimerTimestamp[cpu] + left < due)
+            due = TimerTimestamp[cpu] + left;
+    }
+    TimerDue[cpu] = due;
 }
 
 const s32 TimerPrescaler[4] = {0, 6, 8, 10};
 
 u16 NDS::TimerGetCounter(u32 timer)
 {
-    RunTimers(timer>>2);
+    SyncTimers(timer>>2);
     u32 ret = Timers[timer].Counter;
 
     return ret >> 10;
@@ -1734,7 +1785,7 @@ void NDS::TimerStart(u32 id, u16 cnt)
     u16 curstart = timer->Cnt & (1<<7);
     u16 newstart = cnt & (1<<7);
 
-    RunTimers(id>>2);
+    SyncTimers(id>>2);
 
     timer->Cnt = cnt;
     timer->CycleShift = 10 - TimerPrescaler[cnt & 0x03];
@@ -1748,6 +1799,7 @@ void NDS::TimerStart(u32 id, u16 cnt)
         TimerCheckMask[id>>2] |= 0x01 << (id&0x3);
     else
         TimerCheckMask[id>>2] &= ~(0x01 << (id&0x3));
+    TimerDue[id>>2] = 0;
 }
 
 

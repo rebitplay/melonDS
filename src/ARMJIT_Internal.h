@@ -73,6 +73,10 @@ struct FetchedInstr
     ARMInstrInfo::Info Info;
 };
 
+// A load the front end allows in an idle loop: [base + index + offset] (index -1: none), no writeback.
+// The WebAssembly back end recomputes the address where the loop branches back.
+bool IdleLoopLoad(bool thumb, const FetchedInstr& instr, int& base, int& index, s32& offset);
+
 // size should be 16 bytes because I'm to lazy to use mul and whatnot
 struct __attribute__((packed)) AddressRange
 {

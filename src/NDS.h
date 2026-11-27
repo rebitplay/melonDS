@@ -458,6 +458,8 @@ public: // TODO: Encapsulate the rest of these members
     virtual void StopDMAs(u32 cpu, u32 mode);
 
     void RunTimers(u32 cpu);
+    // RunTimers brings the timers up to date only once one can overflow (TimerDue); SyncTimers always does
+    void SyncTimers(u32 cpu);
 
     virtual u8 ARM9Read8(u32 addr);
     virtual u16 ARM9Read16(u32 addr);
@@ -516,6 +518,9 @@ protected:
     u16 WifiWaitCnt;
     u8 TimerCheckMask[2];
     u64 TimerTimestamp[2];
+    u64 TimerDue[2] {}; // before this timer time no running timer of the CPU overflows (0: unknown)
+    u64 SchedMin = 0;   // the earliest scheduled event, while SchedMinDirty is false
+    bool SchedMinDirty = true;
     DMA DMAs[8];
     u32 DMA9Fill[4];
     u16 IPCSync9, IPCSync7;

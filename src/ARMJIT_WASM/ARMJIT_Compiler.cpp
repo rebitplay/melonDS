@@ -359,6 +359,64 @@ void Compiler::Comp_AddCycles_CI(u32 i)
         ConstantCycles += cycles;
 }
 
+// Pushes 1 when every load of the idle loop this branch closes reads RAM (main RAM or WRAM,
+// 0x02000000-0x03FFFFFF), 0 otherwise: waiting on memory only the CPU's own interrupt handlers or the
+// other CPU (between slices) change is idle; a hardware register is not (IsIdleLoop).
+void Compiler::Comp_IdleLoopReadsRAM()
+{
+    const u32 target = Thumb ? CurInstr.Addr + 4 + ((s32)(CurInstr.Instr << 24) >> 23)
+                             : CurInstr.Addr + 8 + ((s32)(CurInstr.Instr << 8) >> 6);
+    int start = InstrIndex;
+    while (start > 0 && BlockInstrs[start].Addr != target)
+        start--;
+    if (BlockInstrs[start].Addr != target)
+    {
+        Code.I32Const(0);
+        return;
+    }
+    Code.I32Const(1);
+    for (int k = start; k < InstrIndex; k++)
+    {
+        if (BlockInstrs[k].Info.SpecialKind != ARMInstrInfo::special_LoadMem)
+            continue;
+        int base, index;
+        s32 offset;
+        if (!IdleLoopLoad(Thumb, BlockInstrs[k], base, index, offset))
+        {
+            Code.Op(W_Drop);
+            Code.I32Const(0);
+            return;
+        }
+        // a register is in a local while the cache holds it, in the CPU otherwise (after an interpreter call)
+        auto pushReg = [this](int reg)
+        {
+            if (RegCache.Mapping[reg] != -1)
+            {
+                Code.LocalGet(RegCache.Mapping[reg]);
+                return;
+            }
+            Code.LocalGet(LocalCPU);
+            Code.I32Load(OffR + reg * 4);
+        };
+        pushReg(base);
+        if (index >= 0)
+        {
+            pushReg(index);
+            Code.Op(W_I32Add);
+        }
+        if (offset)
+        {
+            Code.I32Const(offset);
+            Code.Op(W_I32Add);
+        }
+        Code.I32Const(25);
+        Code.Op(W_I32ShrU);
+        Code.I32Const(1);
+        Code.Op(W_I32Eq);
+        Code.Op(W_I32And);
+    }
+}
+
 // What the front end's branch following asks of a branch (as the native back ends do): an idle
 // loop flags itself, and a block that went on past a conditional branch leaves when the branch did
 // not go the way it was followed.
@@ -370,7 +428,7 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
         Code.LocalGet(LocalCPU);
         Code.LocalGet(LocalCPU);
         Code.I32Load8U(OffIdleLoop);
-        Code.I32Const(1);
+        Comp_IdleLoopReadsRAM();
         Code.Op(W_I32Or);
         Code.I32Store8(OffIdleLoop);
     }
@@ -799,6 +857,8 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     for (int i = 0; i < instrsCount; i++)
     {
         CurInstr = instrs[i];
+        BlockInstrs = instrs;
+        InstrIndex = i;
         R15 = CurInstr.Addr + (Thumb ? 4 : 8);
         CodeRegion = R15 >> 24;
 
@@ -986,6 +1046,23 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     code.U32(body.Bytes.size());
     code.Bytes.insert(code.Bytes.end(), body.Bytes.begin(), body.Bytes.end());
     Section(module, 10, code);
+#ifdef REBIT_JIT_BLOCK_NAMES
+    {
+        // profiles name the block by its CPU and guest address
+        char blockName[24];
+        snprintf(blockName, sizeof(blockName), "jit%u%s_%08X", Num == 0 ? 9 : 7, Thumb ? "t" : "", BlockInstrs[0].Addr);
+        WasmCode names;
+        names.U32(1);
+        names.U32(Imports.size());
+        Name(names, blockName);
+        WasmCode custom;
+        Name(custom, "name");
+        custom.Byte(1);
+        custom.U32(names.Bytes.size());
+        custom.Bytes.insert(custom.Bytes.end(), names.Bytes.begin(), names.Bytes.end());
+        Section(module, 0, custom);
+    }
+#endif
 
     const u64 started = Platform::GetUSCount();
     const int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());

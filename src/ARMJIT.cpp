@@ -354,6 +354,77 @@ bool DecodeBranch(bool thumb, const FetchedInstr& instr, u32& cond, bool hasLink
     return false;
 }
 
+#ifdef __wasm__
+// A block runs through the front end's interpreter pass its first RebitJitColdRuns times and compiles
+// after: most blocks a scene change runs, run once or twice (Pokemon Platinum: 44% once, 57% under 4
+// times), and a WebAssembly module costs ~60 us to compile and install, a pass a few microseconds.
+u32 RebitJitColdRuns = 4;
+namespace
+{
+std::unordered_map<u32, u32> ColdRuns; // block address | CPU -> passes so far
+}
+#endif
+
+bool IdleLoopLoad(bool thumb, const FetchedInstr& instr, int& base, int& index, s32& offset)
+{
+    const u32 op = instr.Instr;
+    index = -1;
+    offset = 0;
+    if (thumb)
+    {
+        base = (op >> 3) & 0x7;
+        switch (instr.Info.Kind)
+        {
+        case ARMInstrInfo::tk_LDR_IMM: offset = ((op >> 6) & 0x1F) * 4; return true;
+        case ARMInstrInfo::tk_LDRB_IMM: offset = (op >> 6) & 0x1F; return true;
+        case ARMInstrInfo::tk_LDRH_IMM: offset = ((op >> 6) & 0x1F) * 2; return true;
+        case ARMInstrInfo::tk_LDR_SPREL: base = 13; offset = (op & 0xFF) * 4; return true;
+        case ARMInstrInfo::tk_LDR_REG:
+        case ARMInstrInfo::tk_LDRB_REG:
+        case ARMInstrInfo::tk_LDRSB_REG:
+        case ARMInstrInfo::tk_LDRH_REG:
+        case ARMInstrInfo::tk_LDRSH_REG:
+            index = (op >> 6) & 0x7;
+            return true;
+        default: return false;
+        }
+    }
+    // pre-indexed without writeback, the base and the index not the PC, an index added unshifted
+    if (!(op & (1 << 24)) || (op & (1 << 21)))
+        return false;
+    base = (op >> 16) & 0xF;
+    switch (instr.Info.Kind)
+    {
+    case ARMInstrInfo::ak_LDR_IMM:
+    case ARMInstrInfo::ak_LDRB_IMM:
+        offset = op & 0xFFF;
+        break;
+    case ARMInstrInfo::ak_LDRH_IMM:
+    case ARMInstrInfo::ak_LDRSB_IMM:
+    case ARMInstrInfo::ak_LDRSH_IMM:
+        offset = ((op >> 4) & 0xF0) | (op & 0xF);
+        break;
+    case ARMInstrInfo::ak_LDR_REG_LSL:
+    case ARMInstrInfo::ak_LDRB_REG_LSL:
+        if ((op >> 7) & 0x1F)
+            return false;
+        index = op & 0xF;
+        break;
+    case ARMInstrInfo::ak_LDRH_REG:
+    case ARMInstrInfo::ak_LDRSB_REG:
+    case ARMInstrInfo::ak_LDRSH_REG:
+        index = op & 0xF;
+        break;
+    default:
+        return false;
+    }
+    if (base == 15 || index == 15 || (index >= 0 && !(op & (1 << 23))))
+        return false;
+    if (!(op & (1 << 23)))
+        offset = -offset;
+    return true;
+}
+
 bool IsIdleLoop(bool thumb, FetchedInstr* instrs, int instrsCount)
 {
     // see https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/PPCAnalyst.cpp#L678
@@ -366,9 +437,20 @@ bool IsIdleLoop(bool thumb, FetchedInstr* instrs, int instrsCount)
     for (int i = 0; i < instrsCount; i++)
     {
         JIT_DEBUGPRINT("instr %d %08x regs(%x %x) %x %x\n", i, instrs[i].Instr, instrs[i].Info.DstRegs, instrs[i].Info.SrcRegs, regsWrittenTo, regsDisallowedToWrite);
-        if (instrs[i].Info.SpecialKind == ARMInstrInfo::special_WriteMem
-            || instrs[i].Info.SpecialKind == ARMInstrInfo::special_LoadMem)
+        // a loop that stores is never idle. One that loads is only when each load's address stays the same
+        // (its registers are not written in the loop) so the block can check, as the loop branches back,
+        // that it read RAM: hardware registers (the ARM7's SPI/touchscreen polling, timers) change as time
+        // passes, which skipping to the next event would get wrong
+        if (instrs[i].Info.SpecialKind == ARMInstrInfo::special_WriteMem)
             return false;
+        if (instrs[i].Info.SpecialKind == ARMInstrInfo::special_LoadMem)
+        {
+            int base, index;
+            s32 offset;
+            if (!IdleLoopLoad(thumb, instrs[i], base, index, offset)
+                || (regsWrittenTo & (1 << base)) || (index >= 0 && (regsWrittenTo & (1 << index))))
+                return false;
+        }
         if (!thumb && instrs[i].Info.Kind >= ARMInstrInfo::ak_MSR_IMM && instrs[i].Info.Kind <= ARMInstrInfo::ak_MRC)
             return false;
         if (i < instrsCount - 1 && instrs[i].Info.Branches())
@@ -861,6 +943,17 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
     u32 instrHash = (u32)XXH3_64bits(instrValues, numInstrs * 4);
 
     auto prevBlockIt = RestoreCandidates.find(instrHash);
+#ifdef __wasm__
+    if (RebitJitColdRuns > 1 && prevBlockIt == RestoreCandidates.end())
+    {
+        if (ColdRuns.size() >= 65536)
+            ColdRuns.clear();
+        // an address stays hot once it compiled: code that is invalidated and written again compiles again at once
+        u32& runs = ColdRuns.try_emplace(blockAddr | cpu->Num, 0).first->second; // block addresses are even
+        if (runs < RebitJitColdRuns && ++runs < RebitJitColdRuns)
+            return; // this pass ran it
+    }
+#endif
     JitBlock* prevBlock = NULL;
     bool mayRestore = true;
     if (prevBlockIt != RestoreCandidates.end())
@@ -1127,6 +1220,9 @@ template void ARMJIT::CheckAndInvalidate<1, ARMJIT_Memory::memregion_NewSharedWR
 
 void ARMJIT::ResetBlockCache() noexcept
 {
+#ifdef __wasm__
+    ColdRuns.clear();
+#endif
     Log(LogLevel::Debug, "Resetting JIT block cache...\n");
 
     // could be replace through a function which only resets

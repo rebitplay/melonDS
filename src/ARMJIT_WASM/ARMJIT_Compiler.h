@@ -117,6 +117,8 @@ private:
     std::vector<u8> ImportTypes;
     RegisterCache<Compiler, int> RegCache;
     FetchedInstr CurInstr {};
+    FetchedInstr* BlockInstrs = nullptr;
+    int InstrIndex = 0;
     ARM* CurCPU = nullptr;
     bool Thumb = false;
     u32 Num = 0;
@@ -128,6 +130,7 @@ private:
     bool Exit = false;
 
     CompileFunc GetCompileFunc() const;
+    void Comp_IdleLoopReadsRAM();
     CompileFunc GetCompileFuncUnmasked() const;
 
     u32 ImportFunc(u32 pointer, u8 type);
