@@ -108,6 +108,11 @@ private:
     GLuint OBJLayerTex {};
     GLuint OBJDepthTex {};
 
+    // Split targets, for a GL without per-draw-buffer colour masks (rebit_gl.h): the OBJ window flag
+    // has a layer of its own (2, in blue as in the flags layer), and each sprite pass picks its layers
+    // as draw buffers, with the context's colour mask as their mask.
+    bool SplitOBJ {};
+
     GLuint OutputFB {};
     GLuint OutputTex {};
 

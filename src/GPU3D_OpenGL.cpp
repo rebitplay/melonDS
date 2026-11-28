@@ -37,6 +37,8 @@ namespace melonDS
 #include "OpenGL_shaders/3DFinalPassEdgeFS.h"
 #include "OpenGL_shaders/3DFinalPassFogFS.h"
 
+static const char* const kSplitAttrDefine = "#define SplitAttr\n";
+
 bool GLRenderer3D::BuildRenderShader(bool wbuffer)
 {
     std::string wbufdef = "#define WBuffer\n";
@@ -57,13 +59,15 @@ bool GLRenderer3D::BuildRenderShader(bool wbuffer)
         auto pos = fsbuf.find('\n') + 1;
         fsbuf = fsbuf.substr(0, pos) + wbufdef + fsbuf.substr(pos);
     }
+    if (SplitAttr)
+        fsbuf = OpenGL::WithShaderDefines(fsbuf, kSplitAttrDefine);
 
     GLuint prog;
     bool ret = OpenGL::CompileVertexFragmentProgram(prog,
         vsbuf, fsbuf,
         shadername,
         {{"vPosition", 0}, {"vColor", 1}, {"vTexcoord", 2}, {"vPolygonAttr", 3}},
-        {{"oColor", 0}, {"oAttr", 1}});
+        {{"oColor", 0}, {"oAttr", 1}, {"oFog", 2}});
 
     if (!ret) return false;
 
@@ -127,11 +131,15 @@ bool GLRenderer3D::Init()
     glDepthRange(0, 1);
     glClearDepth(1.0);
 
+    SplitAttr = OpenGL::SplitTargets();
+    AttrTargets = -1;
+    const std::string splitdef = SplitAttr ? kSplitAttrDefine : "";
+
     if (!OpenGL::CompileVertexFragmentProgram(ClearShaderPlain,
-            k3DClearVS, k3DClearFS,
+            k3DClearVS, OpenGL::WithShaderDefines(k3DClearFS, splitdef),
             "ClearShaderPlain",
             {{"vPosition", 0}},
-            {{"oColor", 0}, {"oAttr", 1}}))
+            {{"oColor", 0}, {"oAttr", 1}, {"oFog", 2}}))
         return false;
 
     ClearUniformLoc[0] = glGetUniformLocation(ClearShaderPlain, "uColor");
@@ -140,10 +148,10 @@ bool GLRenderer3D::Init()
     ClearUniformLoc[3] = glGetUniformLocation(ClearShaderPlain, "uFogFlag");
 
     if (!OpenGL::CompileVertexFragmentProgram(ClearShaderBitmap,
-              k3DClearBitmapVS, k3DClearBitmapFS,
+              k3DClearBitmapVS, OpenGL::WithShaderDefines(k3DClearBitmapFS, splitdef),
               "ClearShaderBitmap",
               {{"vPosition", 0}},
-              {{"oColor", 0}, {"oAttr", 1}}))
+              {{"oColor", 0}, {"oAttr", 1}, {"oFog", 2}}))
         return false;
 
     ClearBitmapULoc[0] = glGetUniformLocation(ClearShaderBitmap, "uClearBitmapOffset");
@@ -170,7 +178,7 @@ bool GLRenderer3D::Init()
             {{"oColor", 0}}))
         return false;
     if (!OpenGL::CompileVertexFragmentProgram(FinalPassFogShader,
-            k3DFinalPassVS, k3DFinalPassFogFS,
+            k3DFinalPassVS, OpenGL::WithShaderDefines(k3DFinalPassFogFS, splitdef),
             "FinalPassFogShader",
             {{"vPosition", 0}},
             {{"oColor", 0}}))
@@ -193,6 +201,11 @@ bool GLRenderer3D::Init()
     glUniform1i(uni_id, 0);
     uni_id = glGetUniformLocation(FinalPassFogShader, "AttrBuffer");
     glUniform1i(uni_id, 1);
+    if (SplitAttr)
+    {
+        uni_id = glGetUniformLocation(FinalPassFogShader, "FogBuffer");
+        glUniform1i(uni_id, 2);
+    }
 
 
     memset(&ShaderConfig, 0, sizeof(ShaderConfig));
@@ -283,6 +296,15 @@ bool GLRenderer3D::Init()
     glGenTextures(1, &AttrBufferTex);
     SetupDefaultTexParams(AttrBufferTex);
 
+    glGenFramebuffers(1, &FinalFramebuffer);
+
+    if (SplitAttr)
+    {
+        // R: fog flag (the attribute buffer's blue stays unused)
+        glGenTextures(1, &FogBufferTex);
+        SetupDefaultTexParams(FogBufferTex);
+    }
+
     Parent.OutputTex3D = ColorBufferTex;
 
     glEnable(GL_BLEND);
@@ -303,6 +325,9 @@ GLRenderer3D::~GLRenderer3D()
     glDeleteTextures(1, &ColorBufferTex);
     glDeleteTextures(1, &DepthBufferTex);
     glDeleteTextures(1, &AttrBufferTex);
+    glDeleteFramebuffers(1, &FinalFramebuffer);
+    if (SplitAttr)
+        glDeleteTextures(1, &FogBufferTex);
 
     glDeleteVertexArrays(1, &VertexArrayID);
     glDeleteBuffers(1, &VertexBufferID);
@@ -366,6 +391,19 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons) noexcept
     glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, DepthBufferTex, 0);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, AttrBufferTex, 0);
     glDrawBuffers(2, fbassign);
+
+    if (SplitAttr)
+    {
+        glBindTexture(GL_TEXTURE_2D, FogBufferTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ScreenW, ScreenH, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, FogBufferTex, 0);
+        AttrTargets = -1;
+        AttrMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, FinalFramebuffer);
+    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ColorBufferTex, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -874,6 +912,29 @@ int GLRenderer3D::RenderPolygonEdgeBatch(int i) const
     return numpolys;
 }
 
+// The attribute buffer's colour mask (polygon ID and edge flag in red and green, always masked
+// together; the fog flag in blue). With split targets the same choice is which of the attribute
+// and fog attachments of the bound MainFramebuffer are draw buffers.
+void GLRenderer3D::AttrMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+{
+    if (!SplitAttr)
+    {
+        glColorMaski(1, r, g, b, a);
+        return;
+    }
+
+    int targets = (r ? 1 : 0) | (b ? 2 : 0);
+    if (targets == AttrTargets) return;
+    AttrTargets = targets;
+
+    GLenum fbassign[3] = {
+        GL_COLOR_ATTACHMENT0,
+        r ? (GLenum)GL_COLOR_ATTACHMENT1 : (GLenum)GL_NONE,
+        b ? (GLenum)GL_COLOR_ATTACHMENT2 : (GLenum)GL_NONE
+    };
+    glDrawBuffers(3, fbassign);
+}
+
 void GLRenderer3D::RenderSceneChunk(int y, int h)
 {
     bool flags = GPU3D.RenderPolygonRAM[0]->WBuffer;
@@ -906,7 +967,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
     glUniform1i(RenderModeULoc, RenderMode_Opaque);
     glLineWidth(1.0);
 
-    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+    AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
 
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
@@ -1002,7 +1063,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    AttrMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
                     glDepthMask(GL_FALSE);
 
                     // render where stencil is 0xFF
@@ -1032,7 +1093,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                         glDisable(GL_BLEND);
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+                        AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
 
                         // set stencil to the polygon's ID
                         glStencilFunc(GL_ALWAYS, polyid, 0xFF);
@@ -1058,7 +1119,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                         glEnable(GL_BLEND);
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                        AttrMask(GL_FALSE, GL_FALSE, transfog, GL_FALSE);
 
                         // draw where shadow mask has previously been rendered (stencil=0xFE)
                         // when passing, set it to (polyID | 0x40)
@@ -1075,7 +1136,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                     else
                     {
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                        AttrMask(GL_FALSE, GL_FALSE, transfog, GL_FALSE);
 
                         // draw on either background (0xFF) or shadowmask (0xFE)
                         // when passing, set it to (polyID | 0x40)
@@ -1116,7 +1177,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                 glDisable(GL_BLEND);
                 glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-                glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                AttrMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
                 glDepthMask(GL_FALSE);
 
                 // set stencil bit7 where the shadowmask z-fails
@@ -1144,7 +1205,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+                    AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
 
                     // set stencil to polyID
                     glStencilFunc(GL_ALWAYS, polyid, 0xFF);
@@ -1166,7 +1227,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                 {
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    AttrMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
                     glDepthMask(GL_FALSE);
 
                     // render where polyID matches (ignoring other bits)
@@ -1179,7 +1240,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     glEnable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                    AttrMask(GL_FALSE, GL_FALSE, transfog, GL_FALSE);
 
                     // render where bit7 is set (ie. shadow mask)
                     // set bit6 and replace polyID
@@ -1196,7 +1257,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                 {
                     glEnable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                    AttrMask(GL_FALSE, GL_FALSE, transfog, GL_FALSE);
 
                     // render where polyID and bit6 do not match
                     // set bit6 and set polyID
@@ -1218,7 +1279,17 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
     if (GPU3D.RenderDispCnt & 0x00A0) // fog/edge enabled
     {
         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+
+        // This pass reads the depth and attribute textures, which MainFramebuffer has attached. WebGL
+        // refuses such a draw as a feedback loop (INVALID_OPERATION, nothing drawn), whatever the masks
+        // say, so with MainFramebuffer the fog never showed in a browser. FinalFramebuffer holds the
+        // colour buffer alone: the pass neither tests nor writes depth, stencil or attributes.
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, FinalFramebuffer);
+        if (SplitAttr)
+        {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, FogBufferTex);
+        }
 
         glEnable(GL_BLEND);
         glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
@@ -1335,6 +1406,7 @@ void GLRenderer3D::RenderFrame()
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, MainFramebuffer);
+    AttrTargets = -1;
 
     ShaderConfig.uScreenSize[0] = ScreenW;
     ShaderConfig.uScreenSize[1] = ScreenH;
@@ -1403,7 +1475,7 @@ void GLRenderer3D::RenderFrame()
 
     glDisable(GL_BLEND);
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    AttrMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
 

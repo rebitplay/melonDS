@@ -46,6 +46,13 @@ bool CompileVertexFragmentProgram(GLuint& result,
 
 bool CompileComputeProgram(GLuint& result, const std::string& source, const std::string& name);
 
+// Rebit: a GL without per-draw-buffer colour masks (WebGL2 without OES_draw_buffers_indexed, as in
+// Android's WebView) renders with split targets: what the renderers mask apart within one attachment
+// lives in attachments of their own, picked per pass with glDrawBuffers (rebit/recore/rebit_gl.h).
+bool SplitTargets();
+// a shader's source with #define lines after its #version line
+std::string WithShaderDefines(const std::string& source, const std::string& defines);
+
 }
 
 #endif // OPENGLSUPPORT_H

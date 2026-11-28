@@ -232,6 +232,10 @@ void CalcSpriteMosaic(in ivec2 coord, out ivec4 objflags, out vec4 objcolor)
             int mosx = texelFetch(MosaicTex, ivec2(curpos.x, uScanline[curpos.y].MosaicSize.z), 0).r;
             vec4 color = texelFetch(OBJLayerTex, ivec3(curpos * uScaleFactor, 0), 0);
             ivec4 flags = ivec4(texelFetch(OBJLayerTex, ivec3(curpos * uScaleFactor, 1), 0) * 255.0);
+#ifdef SplitOBJ
+            // the OBJ window flag has its own layer
+            flags.b = int(texelFetch(OBJLayerTex, ivec3(curpos * uScaleFactor, 2), 0).b * 255.0);
+#endif
 
             bool latch = false;
             if (mosx == 0)
@@ -284,6 +288,9 @@ vec4 CompositeLayers()
         layercol[4] = texelFetch(OBJLayerTex, ivec3(coord, 0), 0);
         layercol[5] = texelFetch(OBJLayerTex, ivec3(coord, 1), 0);
         objflags = ivec4(layercol[5] * 255.0);
+#ifdef SplitOBJ
+        objflags.b = int(texelFetch(OBJLayerTex, ivec3(coord, 2), 0).b * 255.0);
+#endif
     }
 
     int winmask = uScanline[line].WinMask;

@@ -145,6 +145,7 @@ private:
     // writes, which the interpreter makes)
     void LoadTCM();
 
+    void PushCPU();           // the CPU's address, a constant
     void LoadCPSR();
     void SaveCPSR();
     void PushReg(int reg);    // a guest register's value (R15 is a constant)

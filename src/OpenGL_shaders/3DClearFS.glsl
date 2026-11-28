@@ -6,6 +6,9 @@ uniform uint uFogFlag;
 
 out vec4 oColor;
 out vec4 oAttr;
+#ifdef SplitAttr
+out vec4 oFog;
+#endif
 
 void main()
 {
@@ -14,4 +17,7 @@ void main()
     oAttr.g = 0.0;
     oAttr.b = float(uFogFlag);
     oAttr.a = 1.0;
+#ifdef SplitAttr
+    oFog = vec4(float(uFogFlag), 0.0, 0.0, 1.0);
+#endif
 }

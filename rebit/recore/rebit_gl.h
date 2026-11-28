@@ -11,10 +11,16 @@
 #include <cstddef>
 #include <cstdint>
 
-// per-draw-buffer colour mask: OES_draw_buffers_indexed; without it, buffer 0 only
+// Per-draw-buffer colour masks: OES_draw_buffers_indexed. Chromium has that extension only with its
+// passthrough command decoder, which Android's WebView does not use, so there the renderer runs with
+// split targets (rebitSplitTargets): what it masks apart in one attachment lives in attachments of
+// their own, picked per pass with glDrawBuffers. Buffer 0's mask (all or nothing in this renderer)
+// is then the context's colour mask and the other buffers' masks do nothing here.
 void rebitColorMaski(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 #define glColorMaski rebitColorMaski
 bool rebitHasDrawBuffersIndexed();
+void rebitSetSplitTargets(bool split);
+bool rebitSplitTargets();
 
 static inline void rebitDrawBuffer(GLenum buffer)
 {
@@ -67,6 +73,7 @@ struct RebitGlCache
     RebitGlTexParams* Params;         // by texture name
     GLuint ParamsLength;
     GLint StencilFunc[3], StencilOp[3], StencilMask, DepthFunc, DepthMask;
+    GLint ColorMask;                  // split targets only, as bits r g b a; -1: not known
     GLint Enabled[8];                 // the capabilities below; -1: not known
     GLuint Program, VertexArray, DrawFramebuffer, ReadFramebuffer, ArrayBuffer;
 };
@@ -107,8 +114,10 @@ static inline void rebitGlTexParameteri(GLenum target, GLenum pname, GLint param
     const int t = rebitGlTarget(target);
     const int unit = rebitGl.ActiveUnit - (GLint)GL_TEXTURE0;
     GLint* slot = nullptr;
-    if (t >= 0 && unit >= 0 && unit < RebitGlCache::Units && rebitGl.Textures[unit][t] != RebitGlCache::Unknown
-        && rebitGl.Textures[unit][t] != 0)
+    // no texture bound (an untextured polygon): WebGL answers INVALID_OPERATION, and there is nothing to set
+    if (t >= 0 && unit >= 0 && unit < RebitGlCache::Units && rebitGl.Textures[unit][t] == 0)
+        return;
+    if (t >= 0 && unit >= 0 && unit < RebitGlCache::Units && rebitGl.Textures[unit][t] != RebitGlCache::Unknown)
     {
         RebitGlTexParams* params = rebitGlTexParams(rebitGl.Textures[unit][t]);
         if (params)

@@ -10,6 +10,9 @@ smooth in vec2 fTexcoord;
 
 out vec4 oColor;
 out vec4 oAttr;
+#ifdef SplitAttr
+out vec4 oFog;
+#endif
 
 void main()
 {
@@ -24,5 +27,8 @@ void main()
     oAttr.g = 0.0;
     oAttr.b = float(depth >> 24);
     oAttr.a = 1.0;
+#ifdef SplitAttr
+    oFog = vec4(float(depth >> 24), 0.0, 0.0, 1.0);
+#endif
     gl_FragDepth = fdepth;
 }

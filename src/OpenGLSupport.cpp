@@ -368,6 +368,21 @@ static std::string ToGLSLES(const std::string& source, const std::initializer_li
 }
 #endif
 
+bool SplitTargets()
+{
+#ifdef __EMSCRIPTEN__
+    return rebitSplitTargets();
+#else
+    return false;
+#endif
+}
+
+std::string WithShaderDefines(const std::string& source, const std::string& defines)
+{
+    auto pos = source.find('\n') + 1;
+    return source.substr(0, pos) + defines + source.substr(pos);
+}
+
 bool CompileVertexFragmentProgram(GLuint& result,
     const std::string& vs, const std::string& fs,
     const std::string& name,

@@ -655,16 +655,16 @@ void Compiler::Comp_InterpretInPlace()
     BitSet16 dirty(RegCache.DirtyRegs);
     for (int reg : dirty)
         SaveReg(reg, RegCache.Mapping[reg]);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.LocalGet(LocalCPSR);
     Code.I32Store(OffCPSR);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Const(R15);
     Code.I32Store(OffR + 15 * 4);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Const(CurInstr.CodeCycles);
     Code.I32Store(OffCodeCycles);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Const(CurInstr.Instr);
     Code.I32Store(OffCurInstr);
     Comp_CallInterpreter(InterpretARM[CurInstr.Info.Kind]);

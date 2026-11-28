@@ -85,6 +85,7 @@ private:
     int RenderPolygonBatch(int i) const;
     int RenderPolygonEdgeBatch(int i) const;
     void RenderSceneChunk(int y, int h);
+    void AttrMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 
 
     enum
@@ -161,6 +162,17 @@ private:
     GLuint ColorBufferTex {}, DepthBufferTex {}, AttrBufferTex {};
 
     GLuint MainFramebuffer {};
+
+    // the colour buffer alone, for the final pass (edge marking, fog): it samples the depth and
+    // attribute textures, and WebGL refuses a draw into a framebuffer that has those attached
+    GLuint FinalFramebuffer {};
+
+    // Split targets, for a GL without per-draw-buffer colour masks (rebit_gl.h): the fog flag has a
+    // texture of its own (attachment 2) instead of the attribute buffer's blue, and AttrMask() turns
+    // the attribute and fog attachments on and off as draw buffers.
+    bool SplitAttr {};
+    int AttrTargets = -1;
+    GLuint FogBufferTex {};
 };
 }
 #endif

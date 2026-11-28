@@ -28,6 +28,10 @@ smooth in float fZ;
 
 out vec4 oColor;
 out vec4 oAttr;
+#ifdef SplitAttr
+// the fog flag in a target of its own, for a GL without per-draw-buffer colour masks
+out vec4 oFog;
+#endif
 
 vec4 FinalColor()
 {
@@ -109,6 +113,9 @@ void main()
             oAttr.g = 0.0;
             oAttr.b = float((fPolygonAttr.x >> 15) & 0x1);
             oAttr.a = 1.0;
+#ifdef SplitAttr
+            oFog = vec4(float((fPolygonAttr.x >> 15) & 0x1), 0.0, 0.0, 1.0);
+#endif
         }
         else
         {
@@ -118,6 +125,9 @@ void main()
 
             oAttr.b = 0.0;
             oAttr.a = 1.0;
+#ifdef SplitAttr
+            oFog = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
         }
 
         oColor = col;

@@ -380,7 +380,7 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         {
             static const u32 funcs[3] = {Pointer(&SlowRead9<u32, 0>), Pointer(&SlowRead9<u16, 0>), Pointer(&SlowRead9<u8, 0>)};
             Code.LocalGet(LocalT);
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             EmitCall(ImportFunc(funcs[sizeIndex], Type_I32_2));
         }
         else
@@ -466,7 +466,7 @@ void Compiler::Comp_MemWrite(int size)
         {
             static const u32 funcs[3] = {Pointer(&SlowWrite9<u32, 0>), Pointer(&SlowWrite9<u16, 0>), Pointer(&SlowWrite9<u8, 0>)};
             Code.LocalGet(LocalT);
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.LocalGet(LocalT2);
             EmitCall(ImportFunc(funcs[sizeIndex], Type_Void3));
         }
@@ -840,7 +840,7 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
     Code.I32Const(regsCount);
     if (Num == 0)
     {
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         EmitCall(ImportFunc(store ? Pointer(&SlowBlockTransfer9<true, 0>) : Pointer(&SlowBlockTransfer9<false, 0>), Type_Void4));
     }
     else
@@ -887,7 +887,7 @@ void Compiler::Comp_JumpToReg(bool restoreCPSR)
         Comp_JumpToRegInline();
     else
     {
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalA);
         Code.I32Const(restoreCPSR ? 1 : 0);
         EmitCall(ImportFunc(Num == 0 ? Pointer(&JumpTo9) : Pointer(&JumpTo7), Type_Void3));
@@ -915,7 +915,7 @@ void Compiler::Comp_JumpToRegInline()
     auto setPCAndMode = [this]()
     {
         // R15 = aligned + 4 (ARM) or + 2 (Thumb); the CPSR's T bit
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalT2);
         Code.I32Const(4);
         Code.Op(W_I32Add);
@@ -924,8 +924,8 @@ void Compiler::Comp_JumpToRegInline()
         Code.Op(W_I32Shl);
         Code.Op(W_I32Sub);
         Code.I32Store(OffR + 15 * 4);
-        Code.LocalGet(LocalCPU);
-        Code.LocalGet(LocalCPU);
+        PushCPU();
+        PushCPU();
         Code.I32Load(OffCPSR);
         Code.I32Const(~0x20);
         Code.Op(W_I32And);
@@ -939,12 +939,12 @@ void Compiler::Comp_JumpToRegInline()
     if (Num == 1)
     {
         // ARMv4::JumpToJIT: CodeRegion and CodeCycles from the address, the cycles from the table
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalA);
         Code.I32Const(24);
         Code.Op(W_I32ShrU);
         Code.I32Store(OffCodeRegion);
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalA);
         Code.I32Const(15);
         Code.Op(W_I32ShrU);
@@ -978,12 +978,12 @@ void Compiler::Comp_JumpToRegInline()
     Code.LocalGet(LocalT2);
     Code.I32Const(24);
     Code.Op(W_I32ShrU);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(OffR + 15 * 4);
     Code.I32Const(24);
     Code.Op(W_I32ShrU);
     Code.Op(W_I32Eq);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(offsetof(ARMv5, PU_Map));
     Code.LocalGet(LocalT2);
     Code.I32Const(12);
@@ -998,8 +998,8 @@ void Compiler::Comp_JumpToRegInline()
     Code.If();
     {
         // RegionCodeCycles = MemTimings[addr >> 12][0], kept in LocalT3
-        Code.LocalGet(LocalCPU);
-        Code.LocalGet(LocalCPU);
+        PushCPU();
+        PushCPU();
         Code.LocalGet(LocalT2);
         Code.I32Const(10);
         Code.Op(W_I32ShrU);
@@ -1083,13 +1083,13 @@ void Compiler::Comp_JumpToRegInline()
             Code.LocalGet(LocalB);
             Code.Op(W_I32Add);
             // CodeCycles: the last fetch's
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.LocalGet(LocalRes);
             Code.I32Store(OffCodeCycles);
         }
         Code.Else();
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.LocalGet(LocalB);
             Code.I32Store(OffCodeCycles);
             Code.LocalGet(LocalB);
@@ -1102,7 +1102,7 @@ void Compiler::Comp_JumpToRegInline()
     }
     Code.Else();
     {
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalA);
         Code.I32Const(0);
         EmitCall(ImportFunc(Pointer(&JumpTo9), Type_Void3));
@@ -1198,11 +1198,11 @@ void Compiler::A_Comp_LDM_STM()
         RegCache.Flush();
         if (store && (regs & (1 << 15)))
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Const(R15);
             Code.I32Store(OffR + 15 * 4);
         }
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.I32Const(CurInstr.Instr);
         void (*helper)(ARM*, u32) = Num == 0 ? (store ? &UserBlockTransfer<true, 0> : &UserBlockTransfer<false, 0>)
                                              : (store ? &UserBlockTransfer<true, 1> : &UserBlockTransfer<false, 1>);
@@ -1245,7 +1245,7 @@ void Compiler::A_Comp_LDM_STM()
         Comp_JumpToReg(false);
         if (LoadCyclesAfterJump)
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.LocalGet(LocalCond); // the first address (Comp_MemAccessBlock)
             Code.I32Const(__builtin_popcount(regs));
             EmitCall(ImportFunc(Num == 0 ? Pointer(&AddLoadCyclesAfterJump<0>) : Pointer(&AddLoadCyclesAfterJump<1>), Type_Void3));

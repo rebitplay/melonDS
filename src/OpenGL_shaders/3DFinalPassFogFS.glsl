@@ -2,6 +2,9 @@
 
 uniform sampler2D DepthBuffer;
 uniform sampler2D AttrBuffer;
+#ifdef SplitAttr
+uniform sampler2D FogBuffer;
+#endif
 
 layout(std140) uniform uConfig
 {
@@ -54,9 +57,14 @@ void main()
 
     vec4 ret = vec4(0,0,0,0);
     vec4 depth = texelFetch(DepthBuffer, coord, 0);
+#ifdef SplitAttr
+    // the fog flag has its own target
+    if (texelFetch(FogBuffer, coord, 0).r != 0.0) ret = CalculateFog(depth.r);
+#else
     vec4 attr = texelFetch(AttrBuffer, coord, 0);
 
     if (attr.b != 0.0) ret = CalculateFog(depth.r);
+#endif
 
     oColor = ret;
 }

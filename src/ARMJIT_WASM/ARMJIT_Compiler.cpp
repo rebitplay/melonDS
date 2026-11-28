@@ -183,23 +183,33 @@ void Compiler::Reset()
     LiveBlocks = 0;
 }
 
+// The CPU's address, as a constant: a block belongs to one CPU, whose object does not move while the
+// block lives. V8 on Android has no trap handler for WebAssembly memory, so every load and store there
+// carries an explicit bounds check, unless the address is a constant below the memory's declared
+// minimum (CompileBlock declares the current size). Register, flag and cycle accesses are most of a
+// block's memory traffic: about 10% of the emulation's time in Mario Kart DS with such checks.
+void Compiler::PushCPU()
+{
+    Code.I32Const(static_cast<s32>(reinterpret_cast<uintptr_t>(CurCPU)));
+}
+
 void Compiler::LoadReg(int reg, int local)
 {
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(OffR + reg * 4);
     Code.LocalSet(local);
 }
 
 void Compiler::SaveReg(int reg, int local)
 {
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.LocalGet(local);
     Code.I32Store(OffR + reg * 4);
 }
 
 void Compiler::LoadCPSR()
 {
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
     CPSRDirty = false;
@@ -209,7 +219,7 @@ void Compiler::SaveCPSR()
 {
     if (!CPSRDirty)
         return;
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.LocalGet(LocalCPSR);
     Code.I32Store(OffCPSR);
     CPSRDirty = false;
@@ -268,8 +278,8 @@ void Compiler::CallFunc(void (*func)(ARM*))
 // change them (a call into C++, the block's exit): a load and a store per call, not per instruction.
 void Compiler::FlushCycles()
 {
-    Code.LocalGet(LocalCPU);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
+    PushCPU();
     Code.I32Load(OffCycles);
     Code.LocalGet(LocalCycles);
     Code.Op(W_I32Add);
@@ -289,24 +299,24 @@ void Compiler::LoadTCM()
 {
     if (Num != 0)
         return;
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(offsetof(ARMv5, ITCMSize));
     Code.LocalSet(LocalITCMSize);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(offsetof(ARMv5, DTCMMask));
     Code.LocalSet(LocalDTCMMask);
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(offsetof(ARMv5, DTCMBase));
     Code.LocalSet(LocalDTCMBase);
 }
 
 void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
 {
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     CallFunc(func);
     // the handler may have changed the CPSR (flags, mode, Thumb bit); a block exit right after
     // it (branch following) stores the local
-    Code.LocalGet(LocalCPU);
+    PushCPU();
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
     // and the TCM layout (MCR to CP15)
@@ -395,7 +405,7 @@ void Compiler::Comp_IdleLoopReadsRAM()
                 Code.LocalGet(RegCache.Mapping[reg]);
                 return;
             }
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Load(OffR + reg * 4);
         };
         pushReg(base);
@@ -425,8 +435,8 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
     extern u32 RebitJitNativeMask;
     if (taken && (CurInstr.BranchFlags & branch_IdleBranch) && (RebitJitNativeMask & 0x10000))
     {
-        Code.LocalGet(LocalCPU);
-        Code.LocalGet(LocalCPU);
+        PushCPU();
+        PushCPU();
         Code.I32Load8U(OffIdleLoop);
         Comp_IdleLoopReadsRAM();
         Code.Op(W_I32Or);
@@ -438,7 +448,7 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
     {
         RegCache.PrepareExit();
         // the CPSR local may be newer than memory on this path only; store it unconditionally
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.LocalGet(LocalCPSR);
         Code.I32Store(OffCPSR);
         Comp_AddCycles(ConstantCycles);
@@ -483,7 +493,7 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
 
         if (Exit)
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Const(regionCodeCycles);
             Code.I32Store(offsetof(ARMv5, RegionCodeCycles));
         }
@@ -532,10 +542,10 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
 
         if (Exit)
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Const(codeRegion);
             Code.I32Store(OffCodeRegion);
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Const(codeCycles);
             Code.I32Store(OffCodeCycles);
         }
@@ -572,7 +582,7 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
 
     if (Exit)
     {
-        Code.LocalGet(LocalCPU);
+        PushCPU();
         Code.I32Const(newPC);
         Code.I32Store(OffR + 15 * 4);
     }
@@ -896,16 +906,16 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
         if (comp == nullptr || (CurInstr.BranchFlags & branch_FollowCondTaken)
             || (i == instrsCount - 1 && (!CurInstr.Info.Branches() || isConditional)))
         {
-            Code.LocalGet(LocalCPU);
+            PushCPU();
             Code.I32Const(R15);
             Code.I32Store(OffR + 15 * 4);
             if (comp == nullptr)
             {
                 // what the interpreter's handler reads: the instruction and its fetch timing
-                Code.LocalGet(LocalCPU);
+                PushCPU();
                 Code.I32Const(CurInstr.CodeCycles);
                 Code.I32Store(OffCodeCycles);
-                Code.LocalGet(LocalCPU);
+                PushCPU();
                 Code.I32Const(CurInstr.Instr);
                 Code.I32Store(OffCurInstr);
 
@@ -928,14 +938,14 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
             {
                 // the front end merged BL's two halves into one instruction; the interpreter runs
                 // them one at a time, each with its own half in CurInstr and its own PC
-                Code.LocalGet(LocalCPU);
+                PushCPU();
                 Code.I32Const(CurInstr.Instr & 0xFFFF);
                 Code.I32Store(OffCurInstr);
                 Comp_CallInterpreter(ARMInterpreter::T_BL_LONG_1);
-                Code.LocalGet(LocalCPU);
+                PushCPU();
                 Code.I32Const(R15 + 2);
                 Code.I32Store(OffR + 15 * 4);
-                Code.LocalGet(LocalCPU);
+                PushCPU();
                 Code.I32Const(CurInstr.Instr >> 16);
                 Code.I32Store(OffCurInstr);
                 Comp_CallInterpreter(ARMInterpreter::T_BL_LONG_2);
@@ -1046,7 +1056,9 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     Name(imports, "m");
     imports.Byte(0x02); // memory
     imports.Byte(0x00); // no maximum
-    imports.U32(0);
+    // the memory's size now as the minimum (it only grows): constant addresses below it need no
+    // bounds check where the engine checks explicitly (PushCPU)
+    imports.U32(static_cast<u32>(__builtin_wasm_memory_size(0)));
     for (u32 i = 0; i < Imports.size(); i++)
     {
         char name[12];

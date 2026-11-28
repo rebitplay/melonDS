@@ -40,6 +40,10 @@ smooth in vec2 fTexcoord;
 
 out vec4 oColor;
 out vec4 oFlags;
+#ifdef SplitOBJ
+// the OBJ window flag (blue) in a layer of its own, for a GL without per-draw-buffer colour masks
+out vec4 oWindow;
+#endif
 
 vec4 GetSpritePixel(int sprite, vec2 coord)
 {
@@ -91,6 +95,9 @@ void main()
 
         oColor = vec4(0);
         oFlags = flags;
+#ifdef SplitOBJ
+        oWindow = flags;
+#endif
         return;
     }
 
@@ -147,4 +154,7 @@ void main()
 
     oColor = col;
     oFlags = flags;
+#ifdef SplitOBJ
+    oWindow = flags;
+#endif
 }

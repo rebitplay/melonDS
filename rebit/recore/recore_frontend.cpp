@@ -84,6 +84,9 @@ bool jitEnabled = true;
 // the OpenGL renderer on Recore's WebGL2 context (rebit_gl.h)
 bool glWanted = false;      // melonds_opengl_renderer, read at load
 bool glActive = false;      // the GLRenderer runs
+bool glSplitWanted = false; // melonds_gl_targets=split: split targets even with OES_draw_buffers_indexed
+bool glFailed = false;      // the GLRenderer raised a GL error in this game: software until the next load
+u64 glFrames = 0;           // frames the GLRenderer drew since it started
 retro_hw_render_callback hwRender {};
 GLuint presentReadFB = 0;
 bool jitStats = false;
@@ -165,6 +168,8 @@ void ReadVariables()
         touchEnabled = strcmp(value, "Disabled") != 0;
     if (const char* value = GetVariable("melonds_opengl_renderer"))
         glWanted = strcmp(value, "enabled") == 0;
+    if (const char* value = GetVariable("melonds_gl_targets"))
+        glSplitWanted = strcmp(value, "split") == 0;
     if (const char* value = GetVariable("melonds_jit"))
         jitEnabled = strcmp(value, "disabled") != 0;
     if (const char* value = GetVariable("melonds_jit_stats"))
@@ -413,19 +418,33 @@ public:
     }
 };
 
+void UseSoftwareRenderer()
+{
+    nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
+    RendererSettings settings {1, false, false, false};
+    nds->GetRenderer().SetRenderSettings(settings);
+}
+
 void GLContextReset()
 {
     rebitGlCacheReset();
     if (!nds)
         return;
-    // The renderer masks colour per draw buffer; without OES_draw_buffers_indexed it would draw
-    // wrong, so such browsers keep the software renderer.
-    if (!rebitHasDrawBuffersIndexed())
+    presentReadFB = 0;
+    glFrames = 0;
+    if (glFailed)
     {
-        Log(RETRO_LOG_WARN, "melonDS: no OES_draw_buffers_indexed; software rendering\n");
         glActive = false;
-        presentReadFB = 0;
         return;
+    }
+    // The renderer masks colour per draw buffer (OES_draw_buffers_indexed). A WebGL2 without that
+    // extension (Android's WebView) gets split targets instead: see rebit_gl.h.
+    const bool split = glSplitWanted || !rebitHasDrawBuffersIndexed();
+    rebitSetSplitTargets(split);
+    if (split)
+    {
+        // whatever the page left behind is not this renderer's error (CheckGL)
+        for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}
     }
     nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
     glActive = dynamic_cast<GLRenderer*>(&nds->GetRenderer()) != nullptr;
@@ -433,23 +452,39 @@ void GLContextReset()
     {
         RendererSettings settings {1, false, false, false};
         nds->GetRenderer().SetRenderSettings(settings);
-        Log(RETRO_LOG_INFO, "melonDS: OpenGL renderer on WebGL2\n");
+        Log(RETRO_LOG_INFO, "melonDS: OpenGL renderer on WebGL2%s\n", !split ? ""
+            : glSplitWanted ? ", split targets (melonds_gl_targets)" : ", split targets (no OES_draw_buffers_indexed)");
     }
     else
     {
         Log(RETRO_LOG_WARN, "melonDS: the OpenGL renderer did not start; software rendering\n");
     }
-    presentReadFB = 0;
+}
+
+// Split targets run on WebGL2 implementations that could not all be tried (WebView's command decoder
+// over each phone's driver). A GL error there means draws were refused and the picture is wrong: the
+// software renderer takes over, as before split targets existed. Asked after the first frame (before
+// it is shown), then rarely: glGetError waits for the GPU process.
+void CheckGL()
+{
+    glFrames++;
+    if (!rebitSplitTargets() || (glFrames != 1 && glFrames != 60 && glFrames != 600 && glFrames % 3600 != 0))
+        return;
+    const GLenum error = glGetError();
+    if (error == GL_NO_ERROR)
+        return;
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}
+    Log(RETRO_LOG_WARN, "melonDS: OpenGL error 0x%04x by frame %llu; software rendering\n", (unsigned)error,
+        (unsigned long long)glFrames);
+    glFailed = true;
+    glActive = false;
+    UseSoftwareRenderer();
 }
 
 void GLContextDestroy()
 {
     if (nds && glActive)
-    {
-        nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
-        RendererSettings settings {1, false, false, false};
-        nds->GetRenderer().SetRenderSettings(settings);
-    }
+        UseSoftwareRenderer();
     glActive = false;
     presentReadFB = 0;
 }
@@ -607,6 +642,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
         {"melonds_jit_cold_runs", "Interpreted runs before a JIT block compiles (diagnostics); 4|1|2|3|6|8|16|32"},
         {"melonds_jit_native", "JIT native groups (diagnostics: 1 ARM ALU, 2 ARM branch, 4 Thumb ALU, 8 Thumb branch, 16 memory, 32 register branches, 0x10000 idle loops); 0xffffffff|0|0x1|0x2|0x3|0x4|0x5|0x6|0x7|0x8|0x9|0xa|0xb|0xc|0xd|0xe|0xf|0x10|0x11|0x12|0x13|0x14|0x15|0x16|0x17|0x18|0x19|0x1a|0x1b|0x1c|0x1d|0x1e|0x1f|0x20|0x21|0x22|0x23|0x24|0x25|0x26|0x27|0x28|0x29|0x2a|0x2b|0x2c|0x2d|0x2e|0x2f|0x30|0x31|0x32|0x33|0x34|0x35|0x36|0x37|0x38|0x39|0x3a|0x3b|0x3c|0x3d|0x3e|0x3f|0x10000|0x10001|0x10002|0x10003|0x10004|0x10005|0x10006|0x10007|0x10008|0x10009|0x1000a|0x1000b|0x1000c|0x1000d|0x1000e|0x1000f|0x10010|0x10011|0x10012|0x10013|0x10014|0x10015|0x10016|0x10017|0x10018|0x10019|0x1001a|0x1001b|0x1001c|0x1001d|0x1001e|0x1001f|0x10020|0x10021|0x10022|0x10023|0x10024|0x10025|0x10026|0x10027|0x10028|0x10029|0x1002a|0x1002b|0x1002c|0x1002d|0x1002e|0x1002f|0x10030|0x10031|0x10032|0x10033|0x10034|0x10035|0x10036|0x10037|0x10038|0x10039|0x1003a|0x1003b|0x1003c|0x1003d|0x1003e|0x1003f"},
         {"melonds_opengl_renderer", "OpenGL renderer (WebGL2, read at load); disabled|enabled"},
+        {"melonds_gl_targets", "OpenGL renderer's targets: split is the path for a WebGL2 without OES_draw_buffers_indexed, auto takes it only there (diagnostics, read at load); auto|split"},
         {nullptr, nullptr},
     };
     cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)variables);
@@ -758,6 +794,8 @@ RETRO_API void retro_run(void)
             (unsigned)(compiler.CompileMicroseconds / 1000));
     }
 #endif
+    if (glActive)
+        CheckGL();
     if (showVideo)
         Present();
     DrainAudio();
@@ -854,6 +892,7 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
 
     nds = std::make_unique<NDS>(std::move(args));
     glActive = false;
+    glFailed = false;
     if (benchNullRenderer)
         nds->SetRenderer(std::make_unique<NullRenderer>(nds->GPU));
     else

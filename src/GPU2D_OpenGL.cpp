@@ -70,15 +70,18 @@ bool GLRenderer2D::InitShaders()
                                               {{"oColor", 0}}))
         return false;
 
+    SplitOBJ = OpenGL::SplitTargets();
+    const std::string splitdef = SplitOBJ ? "#define SplitOBJ\n" : "";
+
     if (!OpenGL::CompileVertexFragmentProgram(SpriteShader,
-                                              k2DSpriteVS, k2DSpriteFS,
+                                              k2DSpriteVS, OpenGL::WithShaderDefines(k2DSpriteFS, splitdef),
                                               "2DSpriteShader",
                                               {{"vPosition", 0}, {"vTexcoord", 1}, {"vSpriteIndex", 2}},
-                                              {{"oColor", 0}, {"oFlags", 1}}))
+                                              {{"oColor", 0}, {"oFlags", 1}, {"oWindow", 2}}))
         return false;
 
     if (!OpenGL::CompileVertexFragmentProgram(CompositorShader,
-                                              k2DCompositorVS, k2DCompositorFS,
+                                              k2DCompositorVS, OpenGL::WithShaderDefines(k2DCompositorFS, splitdef),
                                               "2DCompositorShader",
                                               {{"vPosition", 0}},
                                               {{"oColor", 0}}))
@@ -183,6 +186,8 @@ bool GLRenderer2D::InitShaders()
 
 bool GLRenderer2D::InitShaders(GLRenderer2D& other)
 {
+    SplitOBJ = other.SplitOBJ;
+
     LayerPreShader = other.LayerPreShader;
     SpritePreShader = other.SpritePreShader;
     SpriteShader = other.SpriteShader;
@@ -472,7 +477,7 @@ void GLRenderer2D::SetScaleFactor(int scale)
     glUniform1i(CompositorScaleULoc, ScaleFactor);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, OBJLayerTex);
-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, ScreenW, ScreenH, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, ScreenW, ScreenH, SplitOBJ ? 3 : 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
     glBindTexture(GL_TEXTURE_2D, OBJDepthTex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, ScreenW, ScreenH, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, nullptr);
@@ -482,6 +487,12 @@ void GLRenderer2D::SetScaleFactor(int scale)
     glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, OBJLayerTex, 0, 1);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, OBJDepthTex, 0);
     glDrawBuffers(2, fbassign2);
+    if (SplitOBJ)
+    {
+        const GLenum fbassign3[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, OBJLayerTex, 0, 2);
+        glDrawBuffers(3, fbassign3);
+    }
 
     glBindTexture(GL_TEXTURE_2D, OutputTex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -1669,10 +1680,19 @@ void GLRenderer2D::DoRenderSprites(int line)
     // this requires two passes for mosaic emulation, because mosaic flags get set for
     // transparent pixels too, and priority is only checked against opaque pixels
 
+    // Split targets (SplitOBJ): each pass's draw buffers stand for the two buffers' masks. The flags
+    // layer's own mask becomes the context's (rebitColorMaski(0) sets that one there), and the OBJ
+    // window flag goes to layer 2 instead of the flags layer's blue.
+    const GLenum fball[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+    const GLenum fbflags[] = {GL_NONE, GL_COLOR_ATTACHMENT1, GL_NONE};
+    const GLenum fbwindow[] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT2};
+    const GLenum fbsprites[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_NONE};
+
     glClearColor(0, 0, 0, 0);
     glClearDepth(1);
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (SplitOBJ) glDrawBuffers(3, fball);
     glDepthMask(GL_TRUE);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -1683,12 +1703,22 @@ void GLRenderer2D::DoRenderSprites(int line)
     {
         glUniform1i(SpriteRenderTransULoc, 1);
         glColorMaski(1, GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
+        if (SplitOBJ)
+        {
+            glDrawBuffers(3, fbflags);
+            glColorMaski(0, GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
+        }
 
         RenderSprites(false, ystart, yend);
     }
 
     glUniform1i(SpriteRenderTransULoc, 0);
     glColorMaski(1, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
+    if (SplitOBJ && (GPU2D.DispCnt & (1<<15)))
+    {
+        glDrawBuffers(3, fbwindow);
+        glColorMaski(0, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
+    }
 
     RenderSprites(true, ystart, yend);
 
@@ -1697,6 +1727,7 @@ void GLRenderer2D::DoRenderSprites(int line)
     glDepthMask(GL_TRUE);
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_FALSE, GL_TRUE);
+    if (SplitOBJ) glDrawBuffers(3, fbsprites);
 
     RenderSprites(false, ystart, yend);
 
