@@ -73,7 +73,6 @@ constexpr int HybridSmallX = ScreenW * 2 + 2;
 
 std::unique_ptr<NDS> nds;
 void Log(retro_log_level level, const char* fmt, ...);
-std::vector<u8> romData;
 std::string romName;
 std::string savePath;
 
@@ -904,7 +903,6 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
     RendererSettings settings {1, false, false, false};
     nds->GetRenderer().SetRenderSettings(settings);
 
-    romData.assign((const u8*)game->data, (const u8*)game->data + game->size);
     std::vector<u8> save;
     pendingSave.clear();
     saveDirty = false;
@@ -915,9 +913,11 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
         memcpy(cartArgs.SRAM.get(), save.data(), save.size());
         cartArgs.SRAMLength = save.size();
     }
-    auto rom = std::make_unique<u8[]>(romData.size());
-    memcpy(rom.get(), romData.data(), romData.size());
-    auto cart = NDSCart::ParseROM(std::move(rom), romData.size(), nullptr, std::move(cartArgs));
+    // One copy for melonDS's cartridge: Recore keeps game->data for the session, so a third copy
+    // (a frontend vector) made a 128 MB cartridge need ~384 MB and phones ran out of memory at load.
+    auto rom = std::make_unique<u8[]>(game->size);
+    memcpy(rom.get(), game->data, game->size);
+    auto cart = NDSCart::ParseROM(std::move(rom), (u32)game->size, nullptr, std::move(cartArgs));
     if (!cart)
     {
         Log(RETRO_LOG_ERROR, "melonDS could not parse the ROM\n");
