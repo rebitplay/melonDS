@@ -34,10 +34,27 @@ struct sScanline
     ivec4 MosaicSize;
 };
 
+// 192 lines of 160 bytes are 30 KB, over WebGL's guaranteed 16 KB per uniform block (Apple's limit):
+// two blocks of 96 lines, ranges of one buffer
 layout(std140) uniform ubScanlineConfig
 {
-    sScanline uScanline[192];
+    sScanline uScanlineLo[96];
 };
+
+layout(std140) uniform ubScanlineConfigHi
+{
+    sScanline uScanlineHi[96];
+};
+
+// this fragment's line (set first in CompositeLayers)
+sScanline Line;
+
+int SpriteMosaicRow(int y)
+{
+    if (y < 96)
+        return uScanlineLo[y].MosaicSize.z;
+    return uScanlineHi[y - 96].MosaicSize.z;
+}
 
 layout(std140) uniform ubCompositorConfig
 {
@@ -100,10 +117,10 @@ vec4 BG3Fetch(vec2 coord)
 
 vec4 BG0CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[0];
+    ivec2 bgoffset = Line.BGOffset[0];
     vec2 bgpos = vec2(bgoffset.xy) + coord;
 
-    if (uScanline[line].BGMosaicEnable[0] != 0)
+    if (Line.BGMosaicEnable[0] != 0)
     {
         bgpos = floor(bgpos) - vec2(MosaicX, 0);
     }
@@ -113,10 +130,10 @@ vec4 BG0CalcAndFetch(vec2 coord, int line)
 
 vec4 BG1CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[1];
+    ivec2 bgoffset = Line.BGOffset[1];
     vec2 bgpos = vec2(bgoffset.xy) + coord;
 
-    if (uScanline[line].BGMosaicEnable[1] != 0)
+    if (Line.BGMosaicEnable[1] != 0)
     {
         bgpos = floor(bgpos) - vec2(MosaicX, 0);
     }
@@ -126,13 +143,13 @@ vec4 BG1CalcAndFetch(vec2 coord, int line)
 
 vec4 BG2CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[2];
+    ivec2 bgoffset = Line.BGOffset[2];
     vec2 bgpos;
     if (uBGConfig[2].Type >= 2)
     {
         // rotscale BG
         bgpos = vec2(bgoffset.xy) / 256.0;
-        vec4 rotscale = vec4(uScanline[line].BGRotscale[0]) / 256.0;
+        vec4 rotscale = vec4(Line.BGRotscale[0]) / 256.0;
         mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
         bgpos = bgpos + (coord * rsmatrix);
     }
@@ -142,7 +159,7 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
         bgpos = vec2(bgoffset.xy) + coord;
     }
 
-    if (uScanline[line].BGMosaicEnable[2] != 0)
+    if (Line.BGMosaicEnable[2] != 0)
     {
         bgpos = floor(bgpos) - vec2(MosaicX, 0);
     }
@@ -172,13 +189,13 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
 
 vec4 BG3CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[3];
+    ivec2 bgoffset = Line.BGOffset[3];
     vec2 bgpos;
     if (uBGConfig[3].Type >= 2)
     {
         // rotscale BG
         bgpos = vec2(bgoffset.xy) / 256.0;
-        vec4 rotscale = vec4(uScanline[line].BGRotscale[1]) / 256.0;
+        vec4 rotscale = vec4(Line.BGRotscale[1]) / 256.0;
         mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
         bgpos = bgpos + (coord * rsmatrix);
     }
@@ -188,7 +205,7 @@ vec4 BG3CalcAndFetch(vec2 coord, int line)
         bgpos = vec2(bgoffset.xy) + coord;
     }
 
-    if (uScanline[line].BGMosaicEnable[3] != 0)
+    if (Line.BGMosaicEnable[3] != 0)
     {
         bgpos = floor(bgpos) - vec2(MosaicX, 0);
     }
@@ -229,7 +246,7 @@ void CalcSpriteMosaic(in ivec2 coord, out ivec4 objflags, out vec4 objcolor)
         }
         else
         {
-            int mosx = texelFetch(MosaicTex, ivec2(curpos.x, uScanline[curpos.y].MosaicSize.z), 0).r;
+            int mosx = texelFetch(MosaicTex, ivec2(curpos.x, SpriteMosaicRow(curpos.y)), 0).r;
             vec4 color = texelFetch(OBJLayerTex, ivec3(curpos * uScaleFactor, 0), 0);
             ivec4 flags = ivec4(texelFetch(OBJLayerTex, ivec3(curpos * uScaleFactor, 1), 0) * 255.0);
 #ifdef SplitOBJ
@@ -262,11 +279,15 @@ vec4 CompositeLayers()
     vec2 bgcoord = vec2(fTexcoord.x, fract(fTexcoord.y));
     int xpos = int(fTexcoord.x);
     int line = int(fTexcoord.y);
+    if (line < 96)
+        Line = uScanlineLo[line];
+    else
+        Line = uScanlineHi[line - 96];
 
-    if (uScanline[line].MosaicSize.x > 0)
-        MosaicX = texelFetch(MosaicTex, ivec2(bgcoord.x, uScanline[line].MosaicSize.x), 0).r;
+    if (Line.MosaicSize.x > 0)
+        MosaicX = texelFetch(MosaicTex, ivec2(bgcoord.x, Line.MosaicSize.x), 0).r;
 
-    ivec4 col1 = ivec4(ConvertColor(uScanline[line].BackColor), 0x20);
+    ivec4 col1 = ivec4(ConvertColor(Line.BackColor), 0x20);
     int mask1 = 0x20;
     ivec4 col2 = ivec4(0);
     int mask2 = 0;
@@ -279,7 +300,7 @@ vec4 CompositeLayers()
     layercol[3] = BG3CalcAndFetch(bgcoord, line);
 
     ivec4 objflags;
-    if (uScanline[line].MosaicSize.z > 0)
+    if (Line.MosaicSize.z > 0)
     {
         CalcSpriteMosaic(ivec2(fTexcoord.xy), objflags, layercol[4]);
     }
@@ -293,24 +314,24 @@ vec4 CompositeLayers()
 #endif
     }
 
-    int winmask = uScanline[line].WinMask;
+    int winmask = Line.WinMask;
     bool inside_win0, inside_win1;
 
-    if (xpos < uScanline[line].WinPos[0])
+    if (xpos < Line.WinPos[0])
         inside_win0 = ((winmask & (1<<0)) != 0);
-    else if (xpos < uScanline[line].WinPos[1])
+    else if (xpos < Line.WinPos[1])
         inside_win0 = ((winmask & (1<<1)) != 0);
     else
         inside_win0 = ((winmask & (1<<2)) != 0);
 
-    if (xpos < uScanline[line].WinPos[2])
+    if (xpos < Line.WinPos[2])
         inside_win1 = ((winmask & (1<<3)) != 0);
-    else if (xpos < uScanline[line].WinPos[3])
+    else if (xpos < Line.WinPos[3])
         inside_win1 = ((winmask & (1<<4)) != 0);
     else
         inside_win1 = ((winmask & (1<<5)) != 0);
 
-    uint winregs = uScanline[line].WinRegs;
+    uint winregs = Line.WinRegs;
     uint winsel = winregs;
     if (objflags.b > 0)
         winsel = winregs >> 8;

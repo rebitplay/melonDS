@@ -125,7 +125,7 @@ bool GLRenderer2D::InitShaders()
     uniloc = glGetUniformBlockIndex(SpriteShader, "ubSpriteConfig");
     glUniformBlockBinding(SpriteShader, uniloc, 21);
     uniloc = glGetUniformBlockIndex(SpriteShader, "ubSpriteScanlineConfig");
-    glUniformBlockBinding(SpriteShader, uniloc, 24);
+    glUniformBlockBinding(SpriteShader, uniloc, 16);
 
     SpriteRenderTransULoc = glGetUniformLocation(SpriteShader, "uRenderTransparent");
 
@@ -153,6 +153,8 @@ bool GLRenderer2D::InitShaders()
     glUniformBlockBinding(CompositorShader, uniloc, 20);
     uniloc = glGetUniformBlockIndex(CompositorShader, "ubScanlineConfig");
     glUniformBlockBinding(CompositorShader, uniloc, 22);
+    uniloc = glGetUniformBlockIndex(CompositorShader, "ubScanlineConfigHi");
+    glUniformBlockBinding(CompositorShader, uniloc, 17);
     uniloc = glGetUniformBlockIndex(CompositorShader, "ubCompositorConfig");
     glUniformBlockBinding(CompositorShader, uniloc, 23);
 
@@ -1652,7 +1654,7 @@ void GLRenderer2D::DoRenderSprites(int line)
     glDisable(GL_BLEND);
 
     glBindBufferBase(GL_UNIFORM_BUFFER, 21, SpriteConfigUBO);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 24, SpriteScanlineConfigUBO);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 16, SpriteScanlineConfigUBO);
 
     glBindBuffer(GL_UNIFORM_BUFFER, SpriteScanlineConfigUBO);
     glBufferSubData(GL_UNIFORM_BUFFER,
@@ -1837,7 +1839,13 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
     glUseProgram(CompositorShader);
 
     glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
+    // bindings stay under 24, WebGL2's guaranteed MAX_UNIFORM_BUFFER_BINDINGS (30 and 31 were over it).
+    // lines 0-95 and 96-191 (2DCompositorFS: one block would be over 16 KB); 15360 is a multiple of
+    // every UNIFORM_BUFFER_OFFSET_ALIGNMENT up to 1024
+    constexpr GLsizeiptr scanlineHalf = 96 * sizeof(sScanlineConfig::sScanline);
+    static_assert(scanlineHalf % 1024 == 0 || scanlineHalf % 256 == 0);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO, 0, scanlineHalf);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 17, ScanlineConfigUBO, scanlineHalf, scanlineHalf);
     glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
 
     glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
