@@ -442,6 +442,9 @@ public: // TODO: Encapsulate the rest of these members
     void SetIRQ2(u32 irq);
     void ClearIRQ2(u32 irq);
     bool HaltInterrupted(u32 cpu) const;
+    // Rebit (rebit/recore/arm9_call.cpp): runs an ARM9 function of the game to its return between
+    // frames, while the ARM9 waits for an interrupt; RebitCallResult says how it went
+    int RebitCallARM9(u32 func, const u32* args, u32 count, u32 stackTop, u32 maxSteps, u32* result);
     void StopCPU(u32 cpu, u32 mask);
     void ResumeCPU(u32 cpu, u32 mask);
     void GXFIFOStall();

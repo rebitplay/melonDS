@@ -31,7 +31,7 @@ CORE_SOURCES := \
 	teakra/src/parser.cpp teakra/src/processor.cpp teakra/src/teakra.cpp
 CORE_C_SOURCES := fatfs/ff.c fatfs/ffsystem.c fatfs/ffunicode.c sha1/sha1.c tiny-AES-c/aes.c \
 	xxhash/xxhash.c blip-buf/blip_buf.c
-FRONTEND_SOURCES := recore_frontend.cpp platform.cpp rebit_gl.cpp wfc/net_wfc.cpp
+FRONTEND_SOURCES := recore_frontend.cpp platform.cpp rebit_gl.cpp arm9_call.cpp wfc/net_wfc.cpp
 
 # Nintendo WFC through the Rebit proxy (always on): libslirp turns the DS's Ethernet frames into
 # socket calls, which go to the non-blocking WebSocket layer in wfc/rebit_wfc_sock.c. Ported with

@@ -5,6 +5,7 @@
 // touch through the pointer, 32768 Hz audio, the in-game save as /saves/<rom>.sav, states, reset
 // the Recore `mic` extension, the OpenGL renderer on WebGL2 (by option) and Nintendo WFC through
 // the Rebit proxy (always on, wfc/net_wfc.cpp). No cheats or DSi yet.
+#include <algorithm>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include "GPU_Soft.h"
 #include "GPU_OpenGL.h"
 #include "NDS.h"
+#include "ARMJIT.h"
 #include "NDSCart.h"
 #include "Platform.h"
 #include "SPI.h"
@@ -623,6 +625,33 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rebit_mic_set_active(int on)
         nds->Mic.ClearInput();
 }
 
+// Recore's `arm9` extension (rebit/recore/arm9_call.cpp): the host calls the game's own functions
+// between frames and tells the JIT where it wrote code.
+
+// 1 while the ARM9 waits for an interrupt (the game idles), when rebit_arm9_call can run
+extern "C" EMSCRIPTEN_KEEPALIVE int rebit_arm9_idle(void)
+{
+    return nds && nds->ARM9.Halted == 1 ? 1 : 0;
+}
+
+// RebitCallResult (0 ok, 1 not idle, 2 arguments, 3 halted, 4 timeout), -1 without a game
+extern "C" EMSCRIPTEN_KEEPALIVE int rebit_arm9_call(uint32_t func, const uint32_t* args, uint32_t count, uint32_t stackTop, uint32_t* result)
+{
+    if (!nds)
+        return -1;
+    return nds->RebitCallARM9(func, args, count, stackTop, 4000000, result);
+}
+
+// The host wrote code into main RAM (a patched function): compiled blocks there are dropped
+extern "C" EMSCRIPTEN_KEEPALIVE void rebit_arm9_code_written(uint32_t address, uint32_t length)
+{
+    if (!nds || !nds->IsJITEnabled() || address < 0x02000000 || length > 0x400000)
+        return;
+    const u32 end = std::min<u32>(address + length, 0x02400000);
+    for (u32 at = address & ~15u; at < end; at += 16)
+        nds->JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(at);
+}
+
 RETRO_API unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
 RETRO_API void retro_set_environment(retro_environment_t cb)
@@ -926,6 +955,17 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
     }
     nds->SetNDSCart(std::move(cart));
     BootCart();
+
+    // The game's address space for the host (Recore's memory map, The World): the DS's 4 MB of main
+    // RAM at its ARM9 address. It holds the game's code, overlays, heap and data.
+    static retro_memory_descriptor memoryDescriptors[1];
+    memoryDescriptors[0] = {};
+    memoryDescriptors[0].flags = RETRO_MEMDESC_SYSTEM_RAM;
+    memoryDescriptors[0].ptr = nds->MainRAM;
+    memoryDescriptors[0].start = 0x02000000;
+    memoryDescriptors[0].len = 0x400000;
+    retro_memory_map memoryMap {memoryDescriptors, 1};
+    environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &memoryMap);
     return true;
 }
 
