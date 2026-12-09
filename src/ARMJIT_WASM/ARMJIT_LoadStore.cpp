@@ -549,10 +549,17 @@ void Compiler::Comp_MemWrite(int size)
 
 void Compiler::Comp_MemAccess(int rd, int rn, const MemOffset& offset, int size, int flags)
 {
+    // only the loads the front end tracks as literals (ARMJIT.cpp DecodeLiteral: LDR, LDRB, LDRH): a
+    // literal read now must be one a write invalidates; LDRSB and LDRSH from the PC read at run time
     if (NDS.JIT.LiteralOptimizationsEnabled() && rn == 15 && rd != 15 && offset.Imm
-        && !(flags & (memop_Post | memop_Store | memop_Writeback)))
+        && !(flags & (memop_Post | memop_Store | memop_Writeback | memop_SignExtend)))
     {
-        u32 addr = R15 + offset.Value * ((flags & memop_SubtractOffset) ? -1 : 1);
+        // the PC as Thumb reads it is word aligned (as the load below and T_Comp_LoadPCRel take it): without
+        // that, a Thumb literal the front end no longer trusts (written since, InvalidLiterals) came back here
+        // half a word off, outside InvalidLiterals, and was read as a rotated word (Pokemon White 2: a jump to
+        // 0xa5fd0203 for 0x0203a5fd once the field's overlay was loaded again after an in-game trade)
+        u32 base = Thumb ? (R15 & ~0x2) : R15;
+        u32 addr = base + offset.Value * ((flags & memop_SubtractOffset) ? -1 : 1);
         if (Comp_MemLoadLiteral(size, flags & memop_SignExtend, rd, addr))
             return;
     }
