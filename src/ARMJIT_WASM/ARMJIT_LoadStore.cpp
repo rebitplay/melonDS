@@ -302,25 +302,23 @@ bool Compiler::Comp_MemLoadLiteral(int size, bool signExtend, int rd, u32 addr)
 
 namespace
 {
-// a host address: base + (addr & mask), aligned for the access
-void HostAddress(WasmCode& code, u32 base, u32 mask, int size)
+// Fold the constant host base into the wasm memory operand. Only the
+// aligned, masked guest offset needs to be computed at runtime.
+void GuestOffset(WasmCode& code, u32 mask, int size)
 {
     code.LocalGet(LocalT);
     code.I32Const(mask & ~(size / 8 - 1));
     code.Op(W_I32And);
-    code.I32Const(base);
-    code.Op(W_I32Add);
 }
 
-void LoadSized(WasmCode& code, int size, bool signExtend)
+void LoadSized(WasmCode& code, u32 base, u32 mask, int size, bool signExtend)
 {
+    GuestOffset(code, mask, size);
     if (size == 32)
     {
-        code.I32Load(0);
-        // a misaligned word is rotated
+        code.I32Load(base);
+        // rotr already masks the rotation count to five bits.
         code.LocalGet(LocalT);
-        code.I32Const(3);
-        code.Op(W_I32And);
         code.I32Const(3);
         code.Op(W_I32Shl);
         code.Op(W_I32Rotr);
@@ -328,28 +326,29 @@ void LoadSized(WasmCode& code, int size, bool signExtend)
     else if (size == 16)
     {
         if (signExtend)
-            code.I32Load16S(0);
+            code.I32Load16S(base);
         else
-            code.I32Load16U(0);
+            code.I32Load16U(base);
     }
     else
     {
         if (signExtend)
-            code.I32Load8S(0);
+            code.I32Load8S(base);
         else
-            code.I32Load8U(0);
+            code.I32Load8U(base);
     }
 }
 
-void StoreSized(WasmCode& code, int size)
+void StoreSized(WasmCode& code, u32 base, u32 mask, int size)
 {
+    GuestOffset(code, mask, size);
     code.LocalGet(LocalT2);
     if (size == 32)
-        code.I32Store(0);
+        code.I32Store(base);
     else if (size == 16)
-        code.I32Store16(0);
+        code.I32Store16(base);
     else
-        code.I32Store8(0);
+        code.I32Store8(base);
 }
 
 // pushes 1 when the JIT has code in the 16 bytes at (addr & mask) of a region's code index
@@ -398,15 +397,23 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         }
     };
 
+    // A profiled I/O load is unlikely to hit RAM. Skip emitting the RAM
+    // paths: the helper still checks the actual address, TCM and alignment.
+    if (Num == 0 && (CurInstr.DataRegion >> 24) == 0x04)
+    {
+        slow();
+        return;
+    }
+
     if (Num == 0)
     {
         ARMv5* cpu9 = (ARMv5*)CurCPU;
-        // ITCM first (slow), then DTCM, then main RAM
+        // ITCM first, then DTCM, then main RAM
         Code.LocalGet(LocalT);
         Code.LocalGet(LocalITCMSize);
         Code.Op(W_I32LtU);
         Code.IfI32();
-        slow();
+        LoadSized(Code, Pointer(cpu9->ITCM), ITCMPhysicalSize - 1, size, signExtend);
         Code.Else();
         Code.LocalGet(LocalT);
         Code.LocalGet(LocalDTCMMask);
@@ -414,8 +421,7 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         Code.LocalGet(LocalDTCMBase);
         Code.Op(W_I32Eq);
         Code.IfI32();
-        HostAddress(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
-        LoadSized(Code, size, signExtend);
+        LoadSized(Code, Pointer(cpu9->DTCM), 0x3FFF, size, signExtend);
         Code.Else();
         Code.LocalGet(LocalT);
         Code.I32Const(24);
@@ -423,8 +429,7 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         Code.I32Const(0x02);
         Code.Op(W_I32Eq);
         Code.IfI32();
-        HostAddress(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
-        LoadSized(Code, size, signExtend);
+        LoadSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size, signExtend);
         Code.Else();
         slow();
         Code.End();
@@ -440,8 +445,7 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         Code.I32Const(0x02);
         Code.Op(W_I32Eq);
         Code.IfI32();
-        HostAddress(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
-        LoadSized(Code, size, signExtend);
+        LoadSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size, signExtend);
         Code.Else();
         Code.LocalGet(LocalT);
         Code.I32Const(0xFF800000);
@@ -449,8 +453,7 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         Code.I32Const(0x03800000);
         Code.Op(W_I32Eq);
         Code.IfI32();
-        HostAddress(Code, Pointer(NDS.ARM7WRAM), ARM7WRAMSize - 1, size);
-        LoadSized(Code, size, signExtend);
+        LoadSized(Code, Pointer(NDS.ARM7WRAM), ARM7WRAMSize - 1, size, signExtend);
         Code.Else();
         slow();
         Code.End();
@@ -479,6 +482,13 @@ void Compiler::Comp_MemWrite(int size)
         }
     };
 
+    // As for reads, this hint never selects a device or bypasses the bus.
+    if (Num == 0 && (CurInstr.DataRegion >> 24) == 0x04)
+    {
+        slow();
+        return;
+    }
+
     if (Num == 0)
     {
         ARMv5* cpu9 = (ARMv5*)CurCPU;
@@ -494,8 +504,7 @@ void Compiler::Comp_MemWrite(int size)
         Code.LocalGet(LocalDTCMBase);
         Code.Op(W_I32Eq);
         Code.If();
-        HostAddress(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
-        StoreSized(Code, size);
+        StoreSized(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
         Code.Else();
         // main RAM without code in the written bytes
         Code.LocalGet(LocalT);
@@ -507,8 +516,7 @@ void Compiler::Comp_MemWrite(int size)
         Code.Op(W_I32Eqz);
         Code.Op(W_I32And);
         Code.If();
-        HostAddress(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
-        StoreSized(Code, size);
+        StoreSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
         Code.Else();
         slow();
         Code.End();
@@ -526,8 +534,7 @@ void Compiler::Comp_MemWrite(int size)
         Code.Op(W_I32Eqz);
         Code.Op(W_I32And);
         Code.If();
-        HostAddress(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
-        StoreSized(Code, size);
+        StoreSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
         Code.Else();
         Code.LocalGet(LocalT);
         Code.I32Const(0xFF800000);
@@ -538,8 +545,7 @@ void Compiler::Comp_MemWrite(int size)
         Code.Op(W_I32Eqz);
         Code.Op(W_I32And);
         Code.If();
-        HostAddress(Code, Pointer(NDS.ARM7WRAM), ARM7WRAMSize - 1, size);
-        StoreSized(Code, size);
+        StoreSized(Code, Pointer(NDS.ARM7WRAM), ARM7WRAMSize - 1, size);
         Code.Else();
         slow();
         Code.End();
@@ -736,14 +742,17 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
                 Code.LocalGet(LocalDTCMBase);
                 Code.Op(W_I32Ne);
                 Code.Op(W_I32And);
-                Code.LocalGet(LocalT3);
-                Code.I32Const(span);
-                Code.Op(W_I32Add);
-                Code.LocalGet(LocalDTCMMask);
-                Code.Op(W_I32And);
-                Code.LocalGet(LocalDTCMBase);
-                Code.Op(W_I32Ne);
-                Code.Op(W_I32And);
+                if (span)
+                {
+                    Code.LocalGet(LocalT3);
+                    Code.I32Const(span);
+                    Code.Op(W_I32Add);
+                    Code.LocalGet(LocalDTCMMask);
+                    Code.Op(W_I32And);
+                    Code.LocalGet(LocalDTCMBase);
+                    Code.Op(W_I32Ne);
+                    Code.Op(W_I32And);
+                }
             }
             break;
         case 2:
@@ -754,15 +763,19 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
             Code.Op(W_I32Eq);
             break;
         }
-        Code.LocalGet(LocalT3);
-        Code.I32Const(region.Mask);
-        Code.Op(W_I32And);
-        Code.I32Const(region.Mask - span);
-        Code.Op(W_I32LeU);
-        Code.Op(W_I32And);
+        // A single-word LDM/STM has no second endpoint or wrap to check.
+        if (span)
+        {
+            Code.LocalGet(LocalT3);
+            Code.I32Const(region.Mask);
+            Code.Op(W_I32And);
+            Code.I32Const(region.Mask - span);
+            Code.Op(W_I32LeU);
+            Code.Op(W_I32And);
+        }
         if (store && region.CodeIndex)
         {
-            for (int end = 0; end < 2; end++)
+            for (int end = 0; end < (span ? 2 : 1); end++)
             {
                 Code.LocalGet(LocalT3);
                 if (end)
@@ -787,8 +800,6 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
         Code.LocalGet(LocalT3);
         Code.I32Const(region.Mask);
         Code.Op(W_I32And);
-        Code.I32Const(region.Base);
-        Code.Op(W_I32Add);
         Code.LocalSet(LocalT2);
         int i = 0;
         for (int reg = 0; reg < 16; reg++)
@@ -799,20 +810,20 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
             {
                 Code.LocalGet(LocalT2);
                 PushReg(reg);
-                Code.I32Store(i * 4);
+                Code.I32Store(region.Base + i * 4);
             }
             else if (reg == 15)
             {
                 // the PC goes where the jump code reads it
                 Code.I32Const(Pointer(BlockTransferData) + i * 8);
                 Code.LocalGet(LocalT2);
-                Code.I32Load(i * 4);
+                Code.I32Load(region.Base + i * 4);
                 Code.I32Store(0);
             }
             else if (!(reg == rn && skipLoadingRn))
             {
                 Code.LocalGet(LocalT2);
-                Code.I32Load(i * 4);
+                Code.I32Load(region.Base + i * 4);
                 SetReg(reg);
             }
             i++;

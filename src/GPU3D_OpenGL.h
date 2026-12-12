@@ -60,9 +60,6 @@ private:
         u32 IndicesOffset {};
         GLuint PrimType {};
 
-        u32 NumEdgeIndices {};
-        u32 EdgeIndicesOffset {};
-
         u32 RenderKey {};
 
         GLuint TexID {};
@@ -83,7 +80,6 @@ private:
     void SetupPolygonTexture(const RendererPolygon* poly) const;
     int RenderSinglePolygon(int i) const;
     int RenderPolygonBatch(int i) const;
-    int RenderPolygonEdgeBatch(int i) const;
     void RenderSceneChunk(int y, int h);
     void AttrMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 
@@ -150,10 +146,8 @@ private:
 
     GLuint VertexArrayID {};
     GLuint IndexBufferID {};
-    u16 IndexBuffer[2048 * 40] {};
-    u32 NumIndices {}, NumEdgeIndices {};
-
-    const u32 EdgeIndicesOffset = 2048 * 30;
+    u16 IndexBuffer[2048 * 30] {};
+    u32 NumIndices {};
 
     int ScaleFactor {};
     bool BetterPolygons {};

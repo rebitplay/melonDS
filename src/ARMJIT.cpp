@@ -108,7 +108,16 @@ T SlowRead9(u32 addr, ARMv5* cpu)
     else if ((addr & cpu->DTCMMask) == cpu->DTCMBase)
         val = *(T*)&cpu->DTCM[addr & 0x3FFF];
     else if (std::is_same<T, u32>::value)
-        val = NDS::Current->ARM9Read32(addr);
+    {
+        // The DS SDK polls ROMCTRL for every word. Keep both accesses in
+        // the real cartridge interface, without two levels of bus dispatch.
+        if (ConsoleType == 0 && addr == 0x040001A4)
+            val = cpu->NDS.NDSCartSlots[0]->ReadROMCnt(0);
+        else if (ConsoleType == 0 && addr == 0x04100010)
+            val = cpu->NDS.NDSCartSlots[0]->ReadROMData(0);
+        else
+            val = NDS::Current->ARM9Read32(addr);
+    }
     else if (std::is_same<T, u16>::value)
         val = NDS::Current->ARM9Read16(addr);
     else
@@ -156,7 +165,10 @@ void SlowWrite9(u32 addr, ARMv5* cpu, u32 val)
     }
     else if (std::is_same<T, u32>::value)
     {
-        NDS::Current->ARM9Write32(addr, val);
+        if (ConsoleType == 0 && addr == 0x04000400)
+            cpu->NDS.GPU.GPU3D.Write32(addr, val);
+        else
+            NDS::Current->ARM9Write32(addr, val);
     }
     else if (std::is_same<T, u16>::value)
     {
@@ -246,24 +258,6 @@ void ARMJIT::Reset() noexcept
     ResetBlockCache();
 
     Memory.Reset();
-}
-
-void FloodFillSetFlags(FetchedInstr instrs[], int start, u8 flags)
-{
-    for (int j = start; j >= 0; j--)
-    {
-        u8 match = instrs[j].Info.WriteFlags & flags;
-        u8 matchMaybe = (instrs[j].Info.WriteFlags >> 4) & flags;
-        if (matchMaybe) // writes flags maybe
-            instrs[j].SetFlags |= matchMaybe;
-        if (match)
-        {
-            instrs[j].SetFlags |= match;
-            flags &= ~match;
-            if (!flags)
-                return;
-        }
-    }
 }
 
 bool DecodeLiteral(bool thumb, const FetchedInstr& instr, u32& addr)
@@ -912,11 +906,6 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
         }
 
         i++;
-
-        bool canCompile = JITCompiler.CanCompile(thumb, instrs[i - 1].Info.Kind);
-        bool secondaryFlagReadCond = !canCompile || (instrs[i - 1].BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken));
-        if (instrs[i - 1].Info.ReadFlags != 0 || secondaryFlagReadCond)
-            FloodFillSetFlags(instrs, i - 2, !secondaryFlagReadCond ? instrs[i - 1].Info.ReadFlags : 0xF);
     } while(!instrs[i - 1].Info.EndBlock && i < MaxBlockSize && !cpu->Halted && (!cpu->IRQ || (cpu->CPSR & 0x80)));
 
     if (numLiterals)
@@ -1002,7 +991,20 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
         block->StartAddr = blockAddr;
         block->StartAddrLocal = localAddr;
 
-        FloodFillSetFlags(instrs, i - 1, 0xF);
+        // Compute flag liveness only for blocks we actually compile, not cold
+        // interpreter passes. A conditional write (high nibble) can't kill a flag.
+        u8 live = 0xF;
+        for (int j = i - 1; j >= 0; --j)
+        {
+            auto& op = instrs[j];
+            const u8 writes = op.Info.WriteFlags;
+            op.SetFlags = live & (writes | (writes >> 4));
+            if (!JITCompiler.CanCompile(thumb, op.Info.Kind) ||
+                (op.BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken)))
+                live = 0xF;
+            else
+                live = (live & ~writes) | op.Info.ReadFlags;
+        }
 
         JitEnableWrite();
         block->EntryPoint = JITCompiler.CompileBlock(cpu, thumb, instrs, i, hasMemoryInstr);

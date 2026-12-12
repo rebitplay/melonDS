@@ -149,7 +149,7 @@ void ARMv5::UpdateITCMSetting()
 
 // covers updates to a specific PU region's cache/etc settings
 // (not to the region range/enabled status)
-void ARMv5::UpdatePURegion(u32 n)
+void ARMv5::UpdatePURegion(u32 n, bool updateTimings)
 {
     if (!(CP15Control & (1<<0)))
         return;
@@ -251,13 +251,9 @@ void ARMv5::UpdatePURegion(u32 n)
         PU_CodeRW
     );
 
-    for (u32 i = start; i < end; i++)
-    {
-        PU_UserMap[i] = usermask;
-        PU_PrivMap[i] = privmask;
-    }
-
-    UpdateRegionTimings(start, end);
+    memset(PU_UserMap + start, usermask, end - start);
+    memset(PU_PrivMap + start, privmask, end - start);
+    if (updateTimings) UpdateRegionTimings(start, end);
 }
 
 void ARMv5::UpdatePURegions(bool update_all)
@@ -283,13 +279,11 @@ void ARMv5::UpdatePURegions(bool update_all)
         memset(PU_PrivMap, 0, 0x100000);
     }
 
+    // On a full rebuild (including a state load), apply overlapping regions
+    // in priority order, then compute timing only for the final mapping.
     for (int n = 0; n < 8; n++)
-    {
-        UpdatePURegion(n);
-    }
+        UpdatePURegion(n, !update_all);
 
-    // TODO: this is way unoptimized
-    // should be okay unless the game keeps changing shit, tho
     if (update_all) UpdateRegionTimings(0x00000, 0x100000);
 
     // TODO: throw exception if the region we're running in has become non-executable, I guess
@@ -322,6 +316,20 @@ void ARMv5::UpdateRegionTimings(u32 addrstart, u32 addrend)
             MemTimings[i][1] = bustimings[0] << NDS.ARM9ClockShift;
             MemTimings[i][2] = bustimings[2] << NDS.ARM9ClockShift;
             MemTimings[i][3] = bustimings[3] << NDS.ARM9ClockShift;
+        }
+
+        // Four 4 KiB pages share one bus timing entry. Replicate only when
+        // their code/data cache bits agree; keep small regions page-exact.
+        if (!(i & 3) && i + 4 <= addrend)
+        {
+            u32 pages;
+            memcpy(&pages, PU_Map + i, sizeof(pages));
+            if ((pages & 0x50505050u) == (pu & 0x50u) * 0x01010101u)
+            {
+                for (u32 j = 1; j < 4; ++j)
+                    memcpy(MemTimings[i + j], MemTimings[i], sizeof(MemTimings[i]));
+                i += 3;
+            }
         }
     }
 }

@@ -365,6 +365,31 @@ void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
 
 void Compiler::Comp_Condition(u32 cond)
 {
+    // The common conditions test one CPSR bit. GE/LT compare N with V.
+    // Avoid the variable shift of the condition table in tight polling loops.
+    if (cond < 8)
+    {
+        static constexpr u8 shifts[] = {30, 29, 31, 28}; // Z C N V
+        Code.LocalGet(LocalCPSR);
+        Code.I32Const(shifts[cond >> 1]);
+        Code.Op(W_I32ShrU);
+        Code.I32Const(1);
+        Code.Op(W_I32And);
+        if (cond & 1) Code.Op(W_I32Eqz);
+        return;
+    }
+    if (cond == 10 || cond == 11)
+    {
+        Code.LocalGet(LocalCPSR);
+        Code.LocalGet(LocalCPSR);
+        Code.I32Const(3);
+        Code.Op(W_I32Shl);
+        Code.Op(W_I32Xor);
+        Code.I32Const(31);
+        Code.Op(W_I32ShrU);
+        if (cond == 10) Code.Op(W_I32Eqz);
+        return;
+    }
     // ARM::CheckCondition: (ConditionTable[cond] >> (CPSR >> 28)) & 1
     Code.I32Const(ARM::ConditionTable[cond]);
     Code.LocalGet(LocalCPSR);
@@ -1097,20 +1122,22 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     auto& module = ScratchModule;
     module.assign(wasmMagic, wasmMagic + 8);
 
-    auto& types = ScratchTypes;
-    types.Bytes.clear();
-    types.U32(sizeof(FuncTypes) / sizeof(FuncTypes[0]));
-    for (const FuncType& type : FuncTypes)
+    // All blocks share the same type section.
+    if (ScratchTypes.Bytes.empty())
     {
-        types.Byte(0x60);
-        types.U32(type.Params);
-        for (u32 i = 0; i < type.Params; i++)
-            types.Byte(0x7F);
-        types.U32(type.Result ? 1 : 0);
-        if (type.Result)
-            types.Byte(0x7F);
+        ScratchTypes.U32(sizeof(FuncTypes) / sizeof(FuncTypes[0]));
+        for (const FuncType& type : FuncTypes)
+        {
+            ScratchTypes.Byte(0x60);
+            ScratchTypes.U32(type.Params);
+            for (u32 i = 0; i < type.Params; i++)
+                ScratchTypes.Byte(0x7F);
+            ScratchTypes.U32(type.Result ? 1 : 0);
+            if (type.Result)
+                ScratchTypes.Byte(0x7F);
+        }
     }
-    Section(module, 1, types);
+    Section(module, 1, ScratchTypes);
 
     auto& imports = ScratchImports;
     imports.Bytes.clear();
@@ -1124,10 +1151,19 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     imports.U32(static_cast<u32>(__builtin_wasm_memory_size(0)));
     for (u32 i = 0; i < Imports.size(); i++)
     {
-        char name[12];
-        snprintf(name, sizeof(name), "f%u", i);
         Name(imports, "e");
-        Name(imports, name);
+        if (i < 10)
+        {
+            imports.Byte(2);
+            imports.Byte('f');
+            imports.Byte('0' + i);
+        }
+        else
+        {
+            char name[12];
+            snprintf(name, sizeof(name), "f%u", i);
+            Name(imports, name);
+        }
         imports.Byte(0x00); // function
         imports.U32(ImportTypes[i]);
     }

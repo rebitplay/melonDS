@@ -530,7 +530,6 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
     u32 vidx = 0;
 
     u32 iidx = 0;
-    u32 eidx = EdgeIndicesOffset;
 
     u32 curtexparam = 0;
     u32 curtexpal = 0;
@@ -795,26 +794,10 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                 rp->NumIndices += 3;
             }
         }
-
-        rp->EdgeIndicesOffset = eidx;
-        rp->NumEdgeIndices = 0;
-
-        u32 vidx_cur = vidx_first;
-        for (u32 j = 1; j < poly->NumVertices; j++)
-        {
-            IndexBuffer[eidx++] = vidx_cur;
-            IndexBuffer[eidx++] = vidx_cur + 1;
-            vidx_cur++;
-            rp->NumEdgeIndices += 2;
-        }
-        IndexBuffer[eidx++] = vidx_cur;
-        IndexBuffer[eidx++] = vidx_first;
-        rp->NumEdgeIndices += 2;
     }
 
     NumVertices = vidx;
     NumIndices = iidx;
-    NumEdgeIndices = eidx - EdgeIndicesOffset;
 }
 
 void GLRenderer3D::SetupPolygonTexture(const RendererPolygon* poly) const
@@ -884,31 +867,6 @@ int GLRenderer3D::RenderPolygonBatch(int i) const
 
     SetupPolygonTexture(rp);
     glDrawElements(primtype, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->IndicesOffset * 2));
-    return numpolys;
-}
-
-int GLRenderer3D::RenderPolygonEdgeBatch(int i) const
-{
-    const RendererPolygon* rp = &PolygonList[i];
-    u32 renderkey = rp->RenderKey;
-    GLuint texid = rp->TexID;
-    u32 texrepeat = rp->TexRepeat;
-    int numpolys = 0;
-    u32 numindices = 0;
-
-    for (int iend = i; iend < NumFinalPolys; iend++)
-    {
-        const RendererPolygon* cur_rp = &PolygonList[iend];
-        if (cur_rp->RenderKey != renderkey) break;
-        if (cur_rp->TexID != texid) break;
-        if (cur_rp->TexRepeat != texrepeat) break;
-
-        numpolys++;
-        numindices += cur_rp->NumEdgeIndices;
-    }
-
-    SetupPolygonTexture(rp);
-    glDrawElements(GL_LINES, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->EdgeIndicesOffset * 2));
     return numpolys;
 }
 
@@ -1011,35 +969,6 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
         i += RenderPolygonBatch(i);
     }
-
-    // if edge marking is enabled, mark all opaque edges
-    // TODO BETTER EDGE MARKING!!! THIS SUCKS
-    /*if (RenderDispCnt & (1<<5))
-    {
-        UseRenderShader(flags | RenderFlag_Edge);
-        glLineWidth(1.5);
-
-        glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        glColorMaski(1, GL_FALSE, GL_TRUE, GL_FALSE, GL_FALSE);
-
-        glDepthFunc(GL_ALWAYS);
-        glDepthMask(GL_FALSE);
-
-        glStencilFunc(GL_ALWAYS, 0, 0xFF);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glStencilMask(0);
-
-        for (int i = 0; i < NumFinalPolys; )
-        {
-            RendererPolygon* rp = &PolygonList[i];
-
-            if (rp->PolyData->IsShadowMask) { i++; continue; }
-
-            i += RenderPolygonEdgeBatch(i);
-        }
-
-        glDepthMask(GL_TRUE);
-    }*/
 
     glEnable(GL_BLEND);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
@@ -1571,10 +1500,11 @@ void GLRenderer3D::RenderFrame()
         // bind to access the index buffer
         glBindVertexArray(VertexArrayID);
 #ifdef __EMSCRIPTEN__
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(IndexBuffer), nullptr, GL_STREAM_DRAW);
+        // Edge marking is a fullscreen shader pass, not a second index stream.
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, NumIndices * sizeof(u16), IndexBuffer, GL_STREAM_DRAW);
+#else
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, NumIndices * sizeof(u16), IndexBuffer);
 #endif
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, NumIndices * 2, IndexBuffer);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, EdgeIndicesOffset * 2, NumEdgeIndices * 2, IndexBuffer + EdgeIndicesOffset);
 
         RenderSceneChunk(0, 192);
     }

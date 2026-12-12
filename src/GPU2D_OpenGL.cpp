@@ -619,15 +619,18 @@ void GLRenderer2D::UpdateAndRender(int line)
         }
     }
 
-    // for each layer, check if the VRAM and palettes involved are dirty
-
-    for (int layer = 0; layer < 4; layer++)
+    // Most scanlines change neither tiles nor palettes. Check once, before
+    // walking each layer's ranges. B's 256 dirty bits are mirrored above.
+    const bool bgChanged = bgDirty.CheckRange(0, 1024);
+    const bool extPalChanged = bgExtPalDirty.CheckRange(0, 64);
+    const bool checkLayers = bgChanged || extPalChanged || (GPU.PaletteDirty & palmask);
+    for (int layer = 0; checkLayers && layer < 4; layer++)
     {
         const u32* rangeinfo = BGVRAMRange[layer];
 
         // to consider: only check the tileset range that is actually used
         // (would require parsing the tilemap)
-        for (int r = 0; r < 4; r+=2)
+        for (int r = 0; bgChanged && r < 4; r+=2)
         {
             if (rangeinfo[r] == 0xFFFFFFFF)
                 continue;
@@ -651,7 +654,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         if ((cfg.Type == 1 || cfg.Type == 3) && (cfg.PalOffset > 0))
         {
             u32 pal = cfg.PalOffset - 1;
-            if (bgExtPalDirty.CheckRange(pal, pal + 16))
+            if (extPalChanged && bgExtPalDirty.CheckRange(pal, 16))
                 layer_pre_dirty |= (1 << layer);
         }
         else if (cfg.Type <= 4)
@@ -703,8 +706,7 @@ void GLRenderer2D::UpdateAndRender(int line)
 
     // update VRAM and palettes
 
-    int dirtybits = GPU2D.Num ? 256 : 1024;
-    if (bgDirty.CheckRange(0, dirtybits))
+    if (bgChanged)
     {
         // TODO: only do it for active layers?
         // this would require keeping track of the dirty state for areas not included in any layer
@@ -715,7 +717,7 @@ void GLRenderer2D::UpdateAndRender(int line)
 
         glBindTexture(GL_TEXTURE_2D, VRAMTex_BG);
 
-        int texlen = dirtybits >> 6;
+        int texlen = (GPU2D.Num ? 256 : 1024) >> 6;
         for (int i = 0; i < texlen; )
         {
             if (!bgDirty.Data[i])
@@ -741,7 +743,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         }
     }
 
-    if ((GPU.PaletteDirty & palmask) || bgExtPalDirty.CheckRange(0, 64))
+    if ((GPU.PaletteDirty & palmask) || extPalChanged)
     {
         memcpy(&TempPalBuffer[0], &GPU.Palette[GPU2D.Num ? 0x400 : 0], 256*2);
         for (int s = 0; s < 4; s++)
@@ -1928,10 +1930,9 @@ void GLRenderer2D::DrawSprites(u32 line)
         }
     }
 
-    u8* vram; u32 vrammask;
-    GPU2D.GetOBJVRAM(vram, vrammask);
-
-    glBindTexture(GL_TEXTURE_2D, VRAMTex_OBJ);
+    // Engines A and B alternate on every scanline. Binding both sprite
+    // textures unconditionally defeats the GL cache even when nothing changed.
+    u8* vram = nullptr;
 
     int texlen = (GPU2D.Num ? 256 : 512) >> 6;
     for (int i = 0; i < texlen; )
@@ -1951,6 +1952,12 @@ void GLRenderer2D::DrawSprites(u32 line)
         }
         int end = i * 32;
 
+        if (!vram)
+        {
+            u32 vrammask;
+            GPU2D.GetOBJVRAM(vram, vrammask);
+            glBindTexture(GL_TEXTURE_2D, VRAMTex_OBJ);
+        }
         glTexSubImage2D(GL_TEXTURE_2D, 0,
                         0, start,
                         1024, end - start,

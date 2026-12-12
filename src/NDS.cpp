@@ -866,26 +866,27 @@ void NDS::RunSystem(u64 timestamp)
     // most slices end before the next event: nothing to run
     if (!SchedMinDirty && SchedMin > SysTimestamp)
         return;
-    SchedMinDirty = true;
-
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
+    // Collect the next deadline while dispatching this snapshot, rather than
+    // scanning all events again at the start of the next CPU slice. Callbacks
+    // add their own deadlines via ScheduleEvent; CancelEvent invalidates the
+    // result, so never unconditionally clear SchedMinDirty after a callback.
+    SchedMin = UINT64_MAX;
+    SchedMinDirty = false;
+    // Iterate the original mask in event-ID order, including simultaneous events.
+    const u32 valid = UINT32_MAX >> (32 - Event_MAX);
+    for (u32 mask = SchedListMask & valid; mask; mask &= mask - 1)
     {
-        if (!mask) break;
-        if (mask & 0x1)
+        const unsigned i = __builtin_ctz(mask);
+        SchedEvent& evt = SchedList[i];
+        if (evt.Timestamp > SysTimestamp)
         {
-            SchedEvent& evt = SchedList[i];
-
-            if (evt.Timestamp <= SysTimestamp)
-            {
-                SchedListMask &= ~(1<<i);
-
-                EventFunc func = evt.Funcs[evt.FuncID];
-                func(evt.That, evt.Param);
-            }
+            SchedMin = std::min(SchedMin, evt.Timestamp);
+            continue;
         }
 
-        mask >>= 1;
+        SchedListMask &= ~(1u << i);
+        EventFunc func = evt.Funcs[evt.FuncID];
+        func(evt.That, evt.Param);
     }
 }
 

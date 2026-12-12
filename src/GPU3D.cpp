@@ -2526,7 +2526,8 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
     {
         if ((CurCommand & 0xFF) || (NumCommands == 4 && CurCommand == 0))
         {
-            CmdFIFOEntry entry;
+            // The FIFO is serialized as raw 64-bit entries, including padding.
+            CmdFIFOEntry entry{};
             entry.Command = CurCommand & 0xFF;
             entry.Param = val;
             CmdFIFOWrite(entry);
@@ -2881,7 +2882,7 @@ void GPU3D::Write32(u32 addr, u32 val) noexcept
 
     if (addr >= 0x04000440 && addr < 0x040005CC)
     {
-        CmdFIFOEntry entry;
+        CmdFIFOEntry entry{};
         entry.Command = (addr & 0x1FC) >> 2;
         entry.Param = val;
         CmdFIFOWrite(entry);

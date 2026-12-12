@@ -312,7 +312,7 @@ public:
     void UpdateDTCMSetting();
     void UpdateITCMSetting();
 
-    void UpdatePURegion(u32 n);
+    void UpdatePURegion(u32 n, bool updateTimings = true);
     void UpdatePURegions(bool update_all);
 
     u32 RandomLineIndex();
