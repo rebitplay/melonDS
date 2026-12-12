@@ -21,15 +21,35 @@
 // table index, or 0 if compilation/instantiation/table growth failed (the caller falls back to
 // interpreting the block instead of crashing). `imports` are function pointers (table indices) of
 // the C++ functions the block calls; the block imports them as e.f0, e.f1, ... and the memory as e.m.
-EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t* imports, int importCount), {
+EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t* imports, int importCount, uint32_t key), {
     if (!Module.rebitJit) Module.rebitJit = { free: [], used: new Set(), table: wasmExports["__indirect_function_table"] };
     const jit = Module.rebitJit;
     const wasmTable = jit.table;
     try {
-        const module = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + length));
-        const env = { m: wasmMemory };
-        for (let i = 0; i < importCount; i++) env["f" + i] = wasmTable.get(HEAPU32[(imports >> 2) + i]);
-        const instance = new WebAssembly.Instance(module, { e: env });
+        // State loads invalidate guest code, not the browser's compilation of identical wasm.
+        // Always regenerate the block. The address only selects a candidate: compare every
+        // byte and imported function before reusing a stateless export in this runtime.
+        const cache = jit.cache || (jit.cache = new Map());
+        const code = HEAPU8.subarray(bytes, bytes + length);
+        const old = cache.get(key);
+        let match = old && old.code.length === length && old.importCount === importCount;
+        for (let i = 0; match && i < length; i++) match = old.code[i] === code[i];
+        for (let i = 0; match && i < importCount; i++)
+            match = old.env["f" + i] === wasmTable.get(HEAPU32[(imports >> 2) + i]);
+        let fn;
+        if (match) {
+            fn = old.fn;
+        } else {
+            const module = new WebAssembly.Module(code);
+            const env = { m: wasmMemory };
+            for (let i = 0; i < importCount; i++) env["f" + i] = wasmTable.get(HEAPU32[(imports >> 2) + i]);
+            fn = new WebAssembly.Instance(module, { e: env }).exports.f;
+            // Bound both retained exports and byte copies; never keep a view of the heap.
+            if (length <= 2048) {
+                if (cache.size >= 4096 && !old) cache.delete(cache.keys().next().value);
+                cache.set(key, { code: code.slice(), importCount, env, fn });
+            }
+        }
         let index = jit.free.pop();
         if (index === undefined) {
             const chunk = 256;
@@ -37,15 +57,17 @@ EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t*
             for (let i = chunk - 1; i >= 1; i--) jit.free.push(base + i);
             index = base;
         }
-        wasmTable.set(index, instance.exports.f);
+        wasmTable.set(index, fn);
         jit.used.add(index);
         return index;
     } catch (e) {
+        // A retry after a memory/table failure must release cached exports too.
+        jit.cache = null;
         return 0;
     }
 });
 
-// Drops one block's function: its module can be collected and its table slot is reused.
+// Release the table slot independently of the bounded compilation cache.
 EM_JS(int, rebit_jit_release, (int index), {
     const jit = Module.rebitJit;
     if (!jit || !jit.used.delete(index)) return 0;
@@ -190,6 +212,7 @@ Compiler::Compiler(melonDS::NDS& nds) : NDS(nds)
 Compiler::~Compiler()
 {
     rebit_jit_reset();
+    EM_ASM({ if (Module.rebitJit) Module.rebitJit.cache = null; });
 }
 
 void Compiler::Reset()
@@ -1157,12 +1180,13 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 #endif
 
     const u64 started = Platform::GetUSCount();
-    int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
+    const u32 cacheKey = BlockInstrs[0].Addr | Num;
+    int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size(), cacheKey);
     if (index == 0 && LiveBlocks > 0)
     {
         Log(LogLevel::Warn, "WASM JIT: install failed with %u live blocks, resetting block cache\n", LiveBlocks);
         NDS.JIT.ResetBlockCache();
-        index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
+        index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size(), cacheKey);
     }
     CompileMicroseconds += Platform::GetUSCount() - started;
     if (index == 0)

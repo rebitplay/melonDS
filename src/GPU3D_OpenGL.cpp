@@ -84,6 +84,7 @@ bool GLRenderer3D::BuildRenderShader(bool wbuffer)
     glUniform1i(uni_id, 2);
 
     RenderShader[(int)wbuffer] = prog;
+    RenderModeULoc[(int)wbuffer] = glGetUniformLocation(prog, "uRenderMode");
 
     return true;
 }
@@ -94,8 +95,6 @@ void GLRenderer3D::UseRenderShader(bool wbuffer)
     if (CurShaderID == flags) return;
     glUseProgram(RenderShader[flags]);
     CurShaderID = flags;
-
-    RenderModeULoc = glGetUniformLocation(RenderShader[flags], "uRenderMode");
 }
 
 void SetupDefaultTexParams(GLuint tex)
@@ -940,6 +939,15 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 {
     bool flags = GPU3D.RenderPolygonRAM[0]->WBuffer;
     UseRenderShader(flags);
+    // Translucent batches often keep the same mode. A shader switch must still write it.
+    GLuint lastShader = -1;
+    GLint lastMode = -1;
+    auto setMode = [&](GLint mode) {
+        if (lastShader == CurShaderID && lastMode == mode) return;
+        glUniform1i(RenderModeULoc[CurShaderID], mode);
+        lastShader = CurShaderID;
+        lastMode = mode;
+    };
 
     //if (h != 192) glScissor(0, y<<ScaleFactor, 256<<ScaleFactor, h<<ScaleFactor);
 
@@ -965,7 +973,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
     // pass 1: opaque pixels
 
-    glUniform1i(RenderModeULoc, RenderMode_Opaque);
+    setMode(RenderMode_Opaque);
     glLineWidth(1.0);
 
     AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
@@ -1060,7 +1068,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                 {
                     // draw actual shadow mask
 
-                    glUniform1i(RenderModeULoc, RenderMode_ShadowMask);
+                    setMode(RenderMode_ShadowMask);
 
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -1090,7 +1098,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     if (needopaque)
                     {
-                        glUniform1i(RenderModeULoc, RenderMode_Opaque);
+                        setMode(RenderMode_Opaque);
 
                         glDisable(GL_BLEND);
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1106,7 +1114,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                         RenderSinglePolygon(i);
                     }
 
-                    glUniform1i(RenderModeULoc, RenderMode_Translucent);
+                    setMode(RenderMode_Translucent);
 
                     GLboolean transfog;
                     if (!(polyattr & (1<<15))) transfog = fogenable;
@@ -1174,7 +1182,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                 // draw actual shadow mask
 
-                glUniform1i(RenderModeULoc, RenderMode_ShadowMask);
+                setMode(RenderMode_ShadowMask);
 
                 glDisable(GL_BLEND);
                 glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -1202,7 +1210,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                 if (needopaque)
                 {
-                    glUniform1i(RenderModeULoc, RenderMode_Opaque);
+                    setMode(RenderMode_Opaque);
 
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1218,7 +1226,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                     RenderSinglePolygon(i);
                 }
 
-                glUniform1i(RenderModeULoc, RenderMode_Translucent);
+                setMode(RenderMode_Translucent);
 
                 GLboolean transfog;
                 if (!(polyattr & (1<<15))) transfog = fogenable;

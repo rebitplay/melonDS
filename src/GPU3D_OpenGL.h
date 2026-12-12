@@ -100,7 +100,7 @@ private:
     GLuint ClearShaderBitmap {};
 
     GLuint RenderShader[2] {};
-    GLint RenderModeULoc = 0;
+    GLint RenderModeULoc[2] {};
     GLuint CurShaderID = -1;
 
     GLuint FinalPassEdgeShader {};
