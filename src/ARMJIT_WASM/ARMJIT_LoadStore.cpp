@@ -388,6 +388,17 @@ void HasCode(WasmCode& code, const AddressRange* index, u32 mask)
     code.Op(W_I32And);
 }
 
+// One unsigned range check rejects both non-RAM addresses and TCM overlays.
+// Higher mirrors beyond the first overlay use the ordinary bus helpers.
+void InMainRAM9(WasmCode& code, u32 address)
+{
+    code.LocalGet(address);
+    code.I32Const(0x02000000);
+    code.Op(W_I32Sub);
+    code.LocalGet(LocalRAMSpan);
+    code.Op(W_I32LtU);
+}
+
 // Specialize a site for the memory seen while decoding. Only the guard is
 // selected at compile time. A remap or a different runtime address still
 // takes the full bus path, including code invalidation for every store.
@@ -404,7 +415,7 @@ void Access9(WasmCode& code, ARMv5& cpu, u32 hint, int size, bool store, bool si
         base = Pointer(cpu.ITCM);
         mask = ITCMPhysicalSize - 1;
     }
-    else if (dtcm || (hint >> 24) == 2)
+    else if (dtcm)
     {
         code.LocalGet(LocalT);
         code.LocalGet(LocalITCMSize);
@@ -413,25 +424,22 @@ void Access9(WasmCode& code, ARMv5& cpu, u32 hint, int size, bool store, bool si
         code.LocalGet(LocalDTCMMask);
         code.Op(W_I32And);
         code.LocalGet(LocalDTCMBase);
-        code.Op(dtcm ? W_I32Eq : W_I32Ne);
+        code.Op(W_I32Eq);
         code.Op(W_I32And);
-        if (!dtcm)
+        base = Pointer(cpu.DTCM);
+        mask = DTCMPhysicalSize - 1;
+    }
+    else if ((hint >> 24) == 2)
+    {
+        InMainRAM9(code, LocalT);
+        if (store)
         {
-            code.LocalGet(LocalT);
-            code.I32Const(24);
-            code.Op(W_I32ShrU);
-            code.I32Const(2);
-            code.Op(W_I32Eq);
+            HasCode(code, cpu.NDS.JIT.CodeIndexMainRAM, cpu.NDS.MainRAMMask);
+            code.Op(W_I32Eqz);
             code.Op(W_I32And);
-            if (store)
-            {
-                HasCode(code, cpu.NDS.JIT.CodeIndexMainRAM, cpu.NDS.MainRAMMask);
-                code.Op(W_I32Eqz);
-                code.Op(W_I32And);
-            }
         }
-        base = dtcm ? Pointer(cpu.DTCM) : Pointer(cpu.NDS.MainRAM);
-        mask = dtcm ? DTCMPhysicalSize - 1 : cpu.NDS.MainRAMMask;
+        base = Pointer(cpu.NDS.MainRAM);
+        mask = cpu.NDS.MainRAMMask;
     }
     else
     {
@@ -744,24 +752,15 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
             Code.Op(W_I32And);
             break;
         case 1:
-            Code.LocalGet(LocalT3);
-            Code.I32Const(24);
-            Code.Op(W_I32ShrU);
-            Code.I32Const(0x02);
-            Code.Op(W_I32Eq);
             if (Num == 0)
+                InMainRAM9(Code, LocalT3);
+            else
             {
                 Code.LocalGet(LocalT3);
-                Code.LocalGet(LocalITCMSize);
-                Code.Op(W_I32GeU);
-                Code.Op(W_I32And);
-                // not in the DTCM (which may sit over main RAM)
-                Code.LocalGet(LocalT3);
-                Code.LocalGet(LocalDTCMMask);
-                Code.Op(W_I32And);
-                Code.LocalGet(LocalDTCMBase);
-                Code.Op(W_I32Ne);
-                Code.Op(W_I32And);
+                Code.I32Const(24);
+                Code.Op(W_I32ShrU);
+                Code.I32Const(0x02);
+                Code.Op(W_I32Eq);
             }
             break;
         case 2:
@@ -1063,41 +1062,27 @@ void Compiler::Comp_JumpToRegInline()
             Code.End();
             Code.End();
         };
-        // the first fetch: aligned - 2 for a Thumb target at 2 mod 4, else aligned
+        // ARM and Thumb both fetch the word containing the target. Only a
+        // Thumb target in its low half (raw address ending in 01) stops there.
         auto first = [this]()
         {
-            Code.LocalGet(LocalT2);
-            Code.LocalGet(LocalT);
-            Code.LocalGet(LocalT2);
-            Code.I32Const(1);
-            Code.Op(W_I32ShrU);
+            Code.LocalGet(LocalA);
+            Code.I32Const(~3);
             Code.Op(W_I32And);
-            Code.I32Const(1);
-            Code.Op(W_I32Shl);
-            Code.Op(W_I32Sub);
         };
-        // the second: the new R15 (aligned + 4 for ARM, + 2 for Thumb), only for ARM or Thumb at 2 mod 4
-        auto second = [this]()
+        auto second = [&]()
         {
-            Code.LocalGet(LocalT2);
+            first();
             Code.I32Const(4);
             Code.Op(W_I32Add);
-            Code.LocalGet(LocalT);
-            Code.I32Const(1);
-            Code.Op(W_I32Shl);
-            Code.Op(W_I32Sub);
         };
         fetchCycles(first, true);
         Code.LocalSet(LocalB);
-        // two fetches unless Thumb at a word boundary
-        Code.LocalGet(LocalT);
-        Code.Op(W_I32Eqz);
-        Code.LocalGet(LocalT2);
-        Code.I32Const(1);
-        Code.Op(W_I32ShrU);
-        Code.I32Const(1);
+        Code.LocalGet(LocalA);
+        Code.I32Const(3);
         Code.Op(W_I32And);
-        Code.Op(W_I32Or);
+        Code.I32Const(1);
+        Code.Op(W_I32Ne);
         Code.IfI32();
         {
             fetchCycles(second, false);

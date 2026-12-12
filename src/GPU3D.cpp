@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 #include "NDS.h"
 #include "GPU.h"
 #include "FIFO.h"
@@ -911,6 +914,29 @@ int ClipPolygon(GPU3D& gpu, Vertex* vertices, int nverts, int clipstart)
     // TODO: the hardware seems to use a different algorithm. it reacts differently to vertices with W=0
     // some vertices that should get Y=-0x1000 get Y=0x1000 for some reason on hardware. it doesn't make sense.
     // clipping seems to process the Y plane before the X plane.
+
+#ifdef __wasm_simd128__
+    if constexpr (attribs)
+    {
+        // Check X, Y and Z together. Leave boundary crossings to the exact
+        // ordered clipping path, including its rounding between planes.
+        v128_t outside = wasm_i32x4_splat(0);
+        for (int i = clipstart; i < nverts; i++)
+        {
+            const v128_t p = wasm_v128_load(vertices[i].Position);
+            const v128_t w = wasm_i32x4_shuffle(p, p, 3, 3, 3, 3);
+            const v128_t negw = wasm_i32x4_sub(wasm_i32x4_splat(0), w);
+            outside = wasm_v128_or(outside, wasm_v128_or(wasm_i32x4_gt(p, w), wasm_i32x4_lt(p, negw)));
+        }
+        if (!wasm_v128_any_true(outside))
+        {
+            // The only remaining effect of ClipAgainstPlane is idempotent.
+            for (int i = 0; i < nverts; i++)
+                for (auto& color : vertices[i].Color) color |= 0xFFF;
+            return nverts;
+        }
+    }
+#endif
 
     // Z clipping
     nverts = ClipAgainstPlane<2, attribs>(gpu, vertices, nverts, clipstart);

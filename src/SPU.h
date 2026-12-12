@@ -138,23 +138,17 @@ public:
 
     s32 DoRun(u32 cycles)
     {
-        switch ((Cnt >> 29) & 0x3)
+        // Include the enable bit in the format dispatch. Disabled channels
+        // have no timer, FIFO or sample work, regardless of their old format.
+        switch (Cnt >> 29)
         {
-        case 0: return Run<0>(cycles); break;
-        case 1: return Run<1>(cycles); break;
-        case 2: return Run<2>(cycles); break;
-        case 3:
-            if (Num >= 14)
-            {
-                return Run<4>(cycles);
-                break;
-            }
-            else if (Num >= 8)
-            {
-                return Run<3>(cycles);
-                break;
-            }
-            [[fallthrough]];
+        case 4: return Run<0>(cycles);
+        case 5: return Run<1>(cycles);
+        case 6: return Run<2>(cycles);
+        case 7:
+            if (Num >= 14) return Run<4>(cycles);
+            if (Num >= 8) return Run<3>(cycles);
+            return 0;
         default:
             return 0;
         }

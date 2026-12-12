@@ -336,6 +336,12 @@ public:
     u32 ITCMSize;
     u32 DTCMBase, DTCMMask;
     s32 RegionCodeCycles;
+#ifdef __wasm__
+    // Length of the contiguous prefix at 0x02000000 with no TCM overlay.
+    // Derived from CP15, never serialized. Addresses past it can still be RAM.
+    u32 MainRAMSpan = 0;
+    void UpdateMainRAMSpan();
+#endif
 
     u8 ITCM[ITCMPhysicalSize];
     u8* DTCM;

@@ -9,7 +9,7 @@
 namespace melonDS::WasmLocals
 {
 // the parameter, then the locals (all i32)
-constexpr unsigned LocalCPU = 0;
+constexpr unsigned LocalRAMSpan = 0; // parameter; the CPU address is already a constant
 constexpr unsigned LocalCond = 1;
 constexpr unsigned LocalR0 = 2;    // R0..R15 in 2..17, mapped by the register cache
 constexpr unsigned LocalCPSR = 18;

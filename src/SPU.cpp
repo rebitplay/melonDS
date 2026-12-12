@@ -637,8 +637,6 @@ void SPUChannel::NextSample_Noise()
 template<u32 type>
 s32 SPUChannel::Run(u32 cycles)
 {
-    if (!(Cnt & (1<<31))) return 0;
-
     if ((type < 3) && ((Length+LoopPos) < 16)) return 0;
 
     if (KeyOn)
@@ -880,7 +878,7 @@ void SPU::Mix(u32 spucycles)
             SPUChannel* chan = &Channels[i];
 
             s32 channel = chan->DoRun(spucycles);
-            chan->PanOutput(channel, left, right);
+            if (channel) chan->PanOutput(channel, left, right);
         }
 
         // sound capture

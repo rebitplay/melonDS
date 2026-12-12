@@ -91,7 +91,7 @@ EM_JS(void, rebit_jit_reset, (), {
 extern "C" void ARM_Dispatch(melonDS::ARM* cpu, melonDS::JitBlockEntry entry)
 {
     // Helpers can change Cycles, so read it only after the block returns.
-    const int remaining = reinterpret_cast<int (*)(melonDS::ARM*)>(entry)(cpu);
+    const int remaining = reinterpret_cast<int (*)(uint32_t)>(entry)(cpu->NDS.ARM9.MainRAMSpan);
     cpu->Cycles += remaining;
 }
 
@@ -400,8 +400,11 @@ void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
     // and the TCM layout (only CP15 MCR can change ITCM/DTCM)
-    if (!Thumb && CurInstr.Info.Kind == ARMInstrInfo::ak_MCR)
+    if (!Thumb && CurInstr.Info.Kind == ARMInstrInfo::ak_MCR && Num == 0)
+    {
         LoadTCM(Code, ~0u);
+        LoadCPULocal(Code, LocalRAMSpan, offsetof(ARMv5, MainRAMSpan));
+    }
 }
 
 void Compiler::Comp_Condition(u32 cond)

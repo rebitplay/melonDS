@@ -55,6 +55,9 @@ void ARMv5::CP15Reset()
     ITCMSize = 0;
     DTCMBase = 0xFFFFFFFF;
     DTCMMask = 0;
+#ifdef __wasm__
+    UpdateMainRAMSpan();
+#endif
 
     memset(ICache, 0, 0x2000);
     ICacheInvalidateAll();
@@ -103,6 +106,20 @@ void ARMv5::CP15DoSavestate(Savestate* file)
 }
 
 
+#ifdef __wasm__
+void ARMv5::UpdateMainRAMSpan()
+{
+    constexpr u32 start = 0x02000000;
+    // A TCM range starting below main RAM can also cover its first byte.
+    if (ITCMSize > start || (start & DTCMMask) == DTCMBase)
+        MainRAMSpan = 0;
+    else if ((DTCMBase >> 24) == 2)
+        MainRAMSpan = DTCMBase - start;
+    else
+        MainRAMSpan = 0x01000000;
+}
+#endif
+
 void ARMv5::UpdateDTCMSetting()
 {
     u32 newDTCMBase;
@@ -128,6 +145,9 @@ void ARMv5::UpdateDTCMSetting()
         NDS.JIT.Memory.RemapDTCM(newDTCMBase, newDTCMSize);
         DTCMBase = newDTCMBase;
         DTCMMask = newDTCMMask;
+#ifdef __wasm__
+        UpdateMainRAMSpan();
+#endif
     }
 }
 
@@ -144,6 +164,9 @@ void ARMv5::UpdateITCMSetting()
     {
         ITCMSize = 0;
     }
+#ifdef __wasm__
+    UpdateMainRAMSpan();
+#endif
 }
 
 
