@@ -89,7 +89,8 @@ bool glSplitWanted = false; // melonds_gl_targets=split: split targets even with
 bool glFailed = false;      // the GLRenderer raised a GL error in this game: software until the next load
 u64 glFrames = 0;           // frames the GLRenderer drew since it started
 retro_hw_render_callback hwRender {};
-GLuint presentReadFB = 0;
+GLuint presentReadFB[2] = {0, 0};
+GLuint presentReadTex = 0;
 bool jitStats = false;
 // what the last serialization saw (SaveToBuffer): stateEpoch moves whenever the emulator does
 u64 stateEpoch = 1;
@@ -317,18 +318,28 @@ void PresentGL()
     const GLuint texture = top ? *static_cast<GLuint*>(top) : 0;
     const LayoutInfo info = CurrentLayout();
 
-    GLint oldRead = 0, oldDraw = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
-    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
     glDisable(GL_SCISSOR_TEST);
 
-    if (!presentReadFB)
-        glGenFramebuffers(1, &presentReadFB);
+    if (!presentReadFB[0])
+        glGenFramebuffers(2, presentReadFB);
+    if (texture && texture != presentReadTex)
+    {
+        for (int layer = 0; layer < 2; layer++)
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, presentReadFB[layer]);
+            glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+        }
+        presentReadTex = texture;
+    }
+
     const GLuint target = (GLuint)hwRender.get_current_framebuffer();
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (layout == Layout::HybridTop || layout == Layout::HybridBottom)
+    {
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     // the renderer's size: 256x192 per screen times its scale
     const int scale = 1;
@@ -336,9 +347,7 @@ void PresentGL()
     auto blit = [&](int layer, int x0, int y0, int screenScale) {
         if (x0 < 0 || !texture)
             return;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, presentReadFB);
-        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, presentReadFB[layer]);
         const int dw = ScreenW * screenScale, dh = ScreenH * screenScale;
         // Recore's target has its origin at the bottom left; the layout's at the top left
         const int dy0 = info.height - y0 - dh;
@@ -348,10 +357,7 @@ void PresentGL()
     blit(0, info.topX, info.topY, info.topScale);
     blit(1, info.bottomX, info.bottomY, info.bottomScale);
 
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
-    if (scissor)
-        glEnable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
     video_cb(RETRO_HW_FRAME_BUFFER_VALID, info.width, info.height, 0);
 }
@@ -431,7 +437,8 @@ void GLContextReset()
     rebitGlCacheReset();
     if (!nds)
         return;
-    presentReadFB = 0;
+    presentReadFB[0] = presentReadFB[1] = 0;
+    presentReadTex = 0;
     glFrames = 0;
     if (glFailed)
     {
@@ -487,7 +494,8 @@ void GLContextDestroy()
     if (nds && glActive)
         UseSoftwareRenderer();
     glActive = false;
-    presentReadFB = 0;
+    presentReadFB[0] = presentReadFB[1] = 0;
+    presentReadTex = 0;
 }
 
 bool RequestGL()
@@ -736,11 +744,11 @@ static void AdaptSync(double ms)
     if (syncFrameMs > 13.5)
     {
         syncFastFrames = 0;
-        if (++syncSlowFrames >= 120 && cycles < 512)
+        if (++syncSlowFrames >= 60 && cycles < 512)
         {
             cycles *= 2;
             syncSlowFrames = 0;
-            syncSettleFrames = 60;
+            syncSettleFrames = 30;
             syncFrameMs = 0;
             Log(RETRO_LOG_INFO, "melonDS: %.1f ms a frame, CPU sync every %d cycles\n", ms, cycles);
         }
@@ -766,7 +774,7 @@ static void AdaptSync(double ms)
 
 static void SettleSync()
 {
-    syncSettleFrames = 300;
+    syncSettleFrames = 90;
     syncSlowFrames = syncFastFrames = 0;
     syncFrameMs = 0;
 }
@@ -809,8 +817,6 @@ RETRO_API void retro_run(void)
     const bool showVideo = !environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &avEnable) || (avEnable & 1);
     const double runStarted = syncAuto ? emscripten_get_now() : 0;
     nds->RunFrame();
-    if (syncAuto)
-        AdaptSync(emscripten_get_now() - runStarted);
     framesRun++;
     stateEpoch++;
 #ifdef JIT_ENABLED
@@ -826,6 +832,8 @@ RETRO_API void retro_run(void)
         CheckGL();
     if (showVideo)
         Present();
+    if (syncAuto)
+        AdaptSync(emscripten_get_now() - runStarted);
     DrainAudio();
     FlushSave(false);
 }
@@ -971,19 +979,23 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
 
 RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t) { return false; }
 
+// A state is written into one buffer kept for the session (melonDS's own Savestate would allocate
+// 32 MB each time); it grows if a state ever outgrows it.
+static std::vector<u8> stateBuffer;
+
 RETRO_API void retro_unload_game(void)
 {
     stateEpoch++;
     FlushSave(true);
     nds.reset();
     rebit::wfc::DeInit();
+    std::vector<u8>().swap(stateBuffer);
+    stateBufferEpoch = 0;
+    stateBufferLength = 0;
 }
 
 RETRO_API unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 
-// A state is written into one buffer kept for the session (melonDS's own Savestate would allocate
-// 32 MB each time); it grows if a state ever outgrows it.
-static std::vector<u8> stateBuffer;
 // The last serialization stays valid until the emulator moves (a frame, a load, a reset, a cheat):
 // Recore asks for the size twice and then for the state, three serializations of a 6.9 MB DS state
 // per save state otherwise (recore_state_size, then recore_state_save's size and state).
@@ -1001,7 +1013,7 @@ static u32 SaveToBuffer()
 static u32 SerializeToBuffer()
 {
     if (stateBuffer.empty())
-        stateBuffer.resize(24 * 1024 * 1024);
+        stateBuffer.resize(8 * 1024 * 1024);
     for (;;)
     {
         Savestate state(stateBuffer.data(), stateBuffer.size(), true);

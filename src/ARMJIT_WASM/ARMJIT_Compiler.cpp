@@ -18,21 +18,31 @@
 #include "ARMJIT_Locals.h"
 
 // Compiles a block module and puts its function into the module's function table; returns the
-// table index. `imports` are function pointers (table indices) of the C++ functions the block
-// calls; the block imports them as e.f0, e.f1, ... and the memory as e.m.
+// table index, or 0 if compilation/instantiation/table growth failed (the caller falls back to
+// interpreting the block instead of crashing). `imports` are function pointers (table indices) of
+// the C++ functions the block calls; the block imports them as e.f0, e.f1, ... and the memory as e.m.
 EM_JS(int, rebit_jit_install, (const uint8_t* bytes, int length, const uint32_t* imports, int importCount), {
     if (!Module.rebitJit) Module.rebitJit = { free: [], used: new Set(), table: wasmExports["__indirect_function_table"] };
     const jit = Module.rebitJit;
     const wasmTable = jit.table;
-    const module = new WebAssembly.Module(HEAPU8.slice(bytes, bytes + length));
-    const env = { m: wasmMemory };
-    for (let i = 0; i < importCount; i++) env["f" + i] = wasmTable.get(HEAPU32[(imports >> 2) + i]);
-    const instance = new WebAssembly.Instance(module, { e: env });
-    let index = jit.free.pop();
-    if (index === undefined) index = wasmTable.grow(1);
-    wasmTable.set(index, instance.exports.f);
-    jit.used.add(index);
-    return index;
+    try {
+        const module = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + length));
+        const env = { m: wasmMemory };
+        for (let i = 0; i < importCount; i++) env["f" + i] = wasmTable.get(HEAPU32[(imports >> 2) + i]);
+        const instance = new WebAssembly.Instance(module, { e: env });
+        let index = jit.free.pop();
+        if (index === undefined) {
+            const chunk = 256;
+            const base = wasmTable.grow(chunk);
+            for (let i = chunk - 1; i >= 1; i--) jit.free.push(base + i);
+            index = base;
+        }
+        wasmTable.set(index, instance.exports.f);
+        jit.used.add(index);
+        return index;
+    } catch (e) {
+        return 0;
+    }
 });
 
 // Drops one block's function: its module can be collected and its table slot is reused.
@@ -133,10 +143,16 @@ namespace
 {
 void Section(std::vector<u8>& out, u8 id, const WasmCode& content)
 {
-    WasmCode header;
-    header.Byte(id);
-    header.U32(content.Bytes.size());
-    out.insert(out.end(), header.Bytes.begin(), header.Bytes.end());
+    out.push_back(id);
+    u32 v = content.Bytes.size();
+    do
+    {
+        u8 b = v & 0x7F;
+        v >>= 7;
+        if (v)
+            b |= 0x80;
+        out.push_back(b);
+    } while (v);
     out.insert(out.end(), content.Bytes.begin(), content.Bytes.end());
 }
 
@@ -319,8 +335,9 @@ void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
     PushCPU();
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
-    // and the TCM layout (MCR to CP15)
-    LoadTCM();
+    // and the TCM layout (only CP15 MCR can change ITCM/DTCM)
+    if (BlockNeedsTCM && !Thumb && CurInstr.Info.Kind == ARMInstrInfo::ak_MCR)
+        LoadTCM();
 }
 
 void Compiler::Comp_Condition(u32 cond)
@@ -577,7 +594,7 @@ void Compiler::Comp_JumpTo(u32 addr, bool forceNonConstantCycles)
         }
 
         cpu7->CodeRegion = R15 >> 24;
-        cpu7->CodeCycles = addr >> 15;
+        cpu7->CodeCycles = R15 >> 15;
     }
 
     if (Exit)
@@ -888,7 +905,28 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     RegCache = RegisterCache<Compiler, int>(this, instrs, instrsCount);
 
     LoadCPSR();
-    LoadTCM();
+    // ARM9 TCM locals are needed for inline memory accesses and inline register jumps (Comp_JumpToRegInline)
+    BlockNeedsTCM = false;
+    if (Num == 0)
+    {
+        BlockNeedsTCM = hasMemoryInstr;
+        for (int i = 0; !BlockNeedsTCM && i < instrsCount; i++)
+        {
+            const u16 k = instrs[i].Info.Kind;
+            if (Thumb)
+            {
+                if (k == ARMInstrInfo::tk_BX || k == ARMInstrInfo::tk_BLX_REG)
+                    BlockNeedsTCM = true;
+            }
+            else if (k == ARMInstrInfo::ak_BX || k == ARMInstrInfo::ak_BLX_REG
+                || (k <= ARMInstrInfo::ak_CMN_IMM && ((instrs[i].Instr >> 12) & 0xF) == 15))
+            {
+                BlockNeedsTCM = true;
+            }
+        }
+        if (BlockNeedsTCM)
+            LoadTCM();
+    }
 
     for (int i = 0; i < instrsCount; i++)
     {
@@ -1022,8 +1060,6 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
             }
         }
 
-        if (comp == nullptr)
-            LoadCPSR();
     }
 
     RegCache.Flush();
@@ -1034,9 +1070,12 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
     // the module: the function types, the memory and the called functions as imports, the
     // block as the exported function f
-    std::vector<u8> module = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+    static const u8 wasmMagic[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+    auto& module = ScratchModule;
+    module.assign(wasmMagic, wasmMagic + 8);
 
-    WasmCode types;
+    auto& types = ScratchTypes;
+    types.Bytes.clear();
     types.U32(sizeof(FuncTypes) / sizeof(FuncTypes[0]));
     for (const FuncType& type : FuncTypes)
     {
@@ -1050,7 +1089,8 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     }
     Section(module, 1, types);
 
-    WasmCode imports;
+    auto& imports = ScratchImports;
+    imports.Bytes.clear();
     imports.U32(1 + Imports.size());
     Name(imports, "e");
     Name(imports, "m");
@@ -1070,26 +1110,30 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     }
     Section(module, 2, imports);
 
-    WasmCode functions;
+    auto& functions = ScratchFunctions;
+    functions.Bytes.clear();
     functions.U32(1);
     functions.U32(Type_Void1);
     Section(module, 3, functions);
 
-    WasmCode exports;
+    auto& exports = ScratchExports;
+    exports.Bytes.clear();
     exports.U32(1);
     Name(exports, "f");
     exports.Byte(0x00);
     exports.U32(Imports.size());
     Section(module, 7, exports);
 
-    WasmCode body;
+    auto& body = ScratchBody;
+    body.Bytes.clear();
     body.U32(2); // the locals: LocalCount i32, then one i64 (LocalI64)
     body.U32(LocalCount);
     body.Byte(0x7F);
     body.U32(1);
     body.Byte(0x7E);
     body.Bytes.insert(body.Bytes.end(), Code.Bytes.begin(), Code.Bytes.end());
-    WasmCode code;
+    auto& code = ScratchCode;
+    code.Bytes.clear();
     code.U32(1);
     code.U32(body.Bytes.size());
     code.Bytes.insert(code.Bytes.end(), body.Bytes.begin(), body.Bytes.end());
@@ -1113,8 +1157,16 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 #endif
 
     const u64 started = Platform::GetUSCount();
-    const int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
+    int index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
+    if (index == 0 && LiveBlocks > 0)
+    {
+        Log(LogLevel::Warn, "WASM JIT: install failed with %u live blocks, resetting block cache\n", LiveBlocks);
+        NDS.JIT.ResetBlockCache();
+        index = rebit_jit_install(module.data(), module.size(), Imports.data(), Imports.size());
+    }
     CompileMicroseconds += Platform::GetUSCount() - started;
+    if (index == 0)
+        return nullptr;
     InstalledBlocks++;
     LiveBlocks++;
     BlocksCompiled++;

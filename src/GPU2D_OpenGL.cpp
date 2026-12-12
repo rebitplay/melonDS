@@ -1312,7 +1312,11 @@ void GLRenderer2D::UpdateLayerConfig()
     }
 
     glBindBuffer(GL_UNIFORM_BUFFER, LayerConfigUBO);
+#ifdef __EMSCRIPTEN__
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(LayerConfig), &LayerConfig, GL_STREAM_DRAW);
+#else
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(LayerConfig), &LayerConfig);
+#endif
 }
 
 void GLRenderer2D::UpdateOAM(int ystart, int yend)
@@ -1574,7 +1578,11 @@ void GLRenderer2D::UpdateCompositorConfig()
     CompositorConfig.uBlendCoef[2] = EVY;
 
     glBindBuffer(GL_UNIFORM_BUFFER, CompositorConfigUBO);
+#ifdef __EMSCRIPTEN__
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(CompositorConfig), &CompositorConfig, GL_STREAM_DRAW);
+#else
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(CompositorConfig), &CompositorConfig);
+#endif
 }
 
 

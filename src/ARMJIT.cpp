@@ -1007,6 +1007,11 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
         JitEnableWrite();
         block->EntryPoint = JITCompiler.CompileBlock(cpu, thumb, instrs, i, hasMemoryInstr);
         JitEnableExecute();
+        if (!block->EntryPoint)
+        {
+            delete block;
+            return;
+        }
 
         JIT_DEBUGPRINT("block start %p\n", block->EntryPoint);
     }

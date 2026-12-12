@@ -73,7 +73,7 @@ struct RebitGlCache
     RebitGlTexParams* Params;         // by texture name
     GLuint ParamsLength;
     GLint StencilFunc[3], StencilOp[3], StencilMask, DepthFunc, DepthMask;
-    GLint ColorMask;                  // split targets only, as bits r g b a; -1: not known
+    GLint ColorMask[4];               // per draw buffer (0..3), as bits r g b a; -1: not known
     GLint Enabled[8];                 // the capabilities below; -1: not known
     GLuint Program, VertexArray, DrawFramebuffer, ReadFramebuffer, ArrayBuffer;
 };

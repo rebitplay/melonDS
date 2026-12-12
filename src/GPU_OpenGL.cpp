@@ -626,7 +626,11 @@ void GLRenderer::RenderScreen(int ystart, int yend)
         }
 
         glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
+#ifdef __EMSCRIPTEN__
+        glBufferData(GL_UNIFORM_BUFFER, sizeof(FinalPassConfig), &FinalPassConfig, GL_STREAM_DRAW);
+#else
         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
+#endif
 
         glBindBuffer(GL_ARRAY_BUFFER, FPVertexBufferID);
         glBindVertexArray(FPVertexArrayID);
@@ -709,9 +713,16 @@ void GLRenderer::DoCapture(int ystart, int yend)
     if (useSrcB && (Aux0VRAMCap != -1))
     {
         // hi-res VRAM
-        if (dstblock == srcBblock)
+        // WebGL2 (and especially Android WebView's validating command decoder) forbids sampling
+        // from a texture array attached to the draw framebuffer even on a different layer.
+#ifdef __EMSCRIPTEN__
+        const bool needBlit = true;
+#else
+        const bool needBlit = dstblock == srcBblock;
+#endif
+        if (needBlit)
         {
-            // we are reading from the same block we are capturing to
+            // we are reading from the same block we are capturing to (or same texture array on WebGL2)
             // on hardware, it would read the old VRAM contents, then write new stuff
             // but we can't do that with OpenGL
             // so we need to blit it to a temporary framebuffer
@@ -719,7 +730,7 @@ void GLRenderer::DoCapture(int ystart, int yend)
             int blitY0 = (srcBoffset * 64) + ystart;
             int blitY1 = (srcBoffset * 64) + yend;
 
-            if (dstoffset != srcBoffset)
+            if (dstblock == srcBblock && dstoffset != srcBoffset)
                 Log(LogLevel::Error, "GPU_OpenGL: MISMATCHED VRAM OFFSETS ON SAME BANK!!! bank=%d src=%d dst=%d\n",
                        dstblock, srcBoffset, dstoffset);
 
@@ -786,7 +797,11 @@ void GLRenderer::DoCapture(int ystart, int yend)
     CaptureConfig.uBlendFactors[1] = evb;
 
     glBindBuffer(GL_UNIFORM_BUFFER, CaptureConfigUBO);
+#ifdef __EMSCRIPTEN__
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(CaptureConfig), &CaptureConfig, GL_STREAM_DRAW);
+#else
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(CaptureConfig), &CaptureConfig);
+#endif
 
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
@@ -847,7 +862,11 @@ void GLRenderer::DoCapture(int ystart, int yend)
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, CaptureVtxBuffer);
+#ifdef __EMSCRIPTEN__
+    glBufferData(GL_ARRAY_BUFFER, numvtx * 4 * sizeof(u16), vtxbuf, GL_STREAM_DRAW);
+#else
     glBufferSubData(GL_ARRAY_BUFFER, 0, numvtx * 4 * sizeof(u16), vtxbuf);
+#endif
 
     glBindVertexArray(CaptureVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, numvtx);

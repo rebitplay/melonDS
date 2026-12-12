@@ -46,20 +46,21 @@ bool rebitSplitTargets()
 
 void rebitColorMaski(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
-    if (!SplitTargets)
-    {
-        rebit_gl_color_maski(buf, r, g, b, a);
-        return;
-    }
-    if (buf != 0)
+    if (SplitTargets && buf != 0)
         return;
     const GLint mask = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
 #ifndef REBIT_GL_NO_CACHE
-    if (rebitGl.ColorMask == mask)
-        return;
-    rebitGl.ColorMask = mask;
+    if (buf < 4)
+    {
+        if (rebitGl.ColorMask[buf] == mask)
+            return;
+        rebitGl.ColorMask[buf] = mask;
+    }
 #endif
-    glColorMask(r, g, b, a);
+    if (!SplitTargets)
+        rebit_gl_color_maski(buf, r, g, b, a);
+    else
+        glColorMask(r, g, b, a);
 }
 
 namespace
@@ -132,7 +133,8 @@ void rebitGlCacheReset()
         rebitGl.Params[i] = {-1, -1, -1, -1};
     rebitGl.StencilFunc[0] = rebitGl.StencilOp[0] = -1;
     rebitGl.StencilMask = rebitGl.DepthFunc = rebitGl.DepthMask = -1;
-    rebitGl.ColorMask = -1;
+    for (GLint& mask : rebitGl.ColorMask)
+        mask = -1;
     for (GLint& enabled : rebitGl.Enabled)
         enabled = -1;
     rebitGl.Program = rebitGl.VertexArray = RebitGlCache::Unknown;

@@ -113,6 +113,8 @@ private:
 
     // per block
     WasmCode Code;
+    std::vector<u8> ScratchModule;
+    WasmCode ScratchTypes, ScratchImports, ScratchFunctions, ScratchExports, ScratchBody, ScratchCode;
     std::vector<u32> Imports;  // function pointers (table indices) the block calls
     std::vector<u8> ImportTypes;
     RegisterCache<Compiler, int> RegCache;
@@ -128,6 +130,7 @@ private:
     bool CPSRDirty = false;
     bool IrregularCycles = false;
     bool Exit = false;
+    bool BlockNeedsTCM = false;
     bool LoadCyclesAfterJump = false; // A_Comp_LDM_STM: the block transfer leaves the cycles to it
 
     CompileFunc GetCompileFunc() const;
