@@ -211,7 +211,12 @@ private:
     bool SpriteConfigDirty {};
     bool SpriteDirty {};
 
-    u16 TempPalBuffer[256 * (1 + (4*16))] {};
+    // Each palette texture starts with one normal row, followed by the
+    // VRAM-backed extended palettes. Sprite uploads can be deferred.
+    u16 BGPalette[256 * (1 + 4*16)] {};
+    u16 OBJPalette[256 * (1 + 16)] {};
+    bool BGPaletteValid {};
+    bool OBJPaletteValid {};
 
     bool IsScreenOn();
 

@@ -1001,9 +1001,16 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
         // Compute flag liveness only for blocks we actually compile, not cold
         // interpreter passes. A conditional write (high nibble) can't kill a flag.
         u8 live = 0xF;
+#ifdef __wasm__
+        u16 futureRegs = 0;
+#endif
         for (int j = i - 1; j >= 0; --j)
         {
             auto& op = instrs[j];
+#ifdef __wasm__
+            futureRegs |= (op.Info.SrcRegs & 0x7FFF) | op.Info.DstRegs;
+            op.FutureRegs = futureRegs;
+#endif
             const u8 writes = op.Info.WriteFlags;
             op.SetFlags = live & (writes | (writes >> 4));
             if (!JITCompiler.CanCompile(thumb, op.Info.Kind) ||

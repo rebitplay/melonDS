@@ -455,7 +455,8 @@ void GLRenderer2D::Reset()
     SpriteConfigDirty = true;
     SpriteDirty = true;
 
-    memset(TempPalBuffer, 0, sizeof(TempPalBuffer));
+    BGPaletteValid = false;
+    OBJPaletteValid = false;
 }
 
 void GLRenderer2D::PostSavestate()
@@ -535,6 +536,20 @@ bool GLRenderer2D::IsScreenOn()
 }
 
 
+// Upload the extended rows only after a VRAM change or a renderer reset.
+// The ordinary 512-byte row is frequently rewritten with identical values.
+static void UploadPalette(u16* buffer, const u8* palette, const u16* extended, int rows)
+{
+    memcpy(buffer, palette, 256 * sizeof(u16));
+    if (rows > 1)
+        memcpy(buffer + 256, extended, (rows - 1) * 256 * sizeof(u16));
+#ifdef __EMSCRIPTEN__
+    rebitTexSubImage2D1555(GL_TEXTURE_2D, 0, 0, 0, 256, rows, buffer);
+#else
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, rows, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, buffer);
+#endif
+}
+
 void GLRenderer2D::UpdateAndRender(int line)
 {
     u32 palmask = 1 << (GPU2D.Num * 2);
@@ -593,7 +608,8 @@ void GLRenderer2D::UpdateAndRender(int line)
     NonStupidBitField<64> bgExtPalDirty;
     NonStupidBitField<16> objExtPalDirty;
 
-    if (screenon)
+    const bool checkVRAM = screenon && GPU.CheckVRAM2D(GPU2D.Num, false);
+    if (checkVRAM)
     {
         if (GPU2D.Num == 0)
         {
@@ -621,9 +637,14 @@ void GLRenderer2D::UpdateAndRender(int line)
 
     // Most scanlines change neither tiles nor palettes. Check once, before
     // walking each layer's ranges. B's 256 dirty bits are mirrored above.
-    const bool bgChanged = bgDirty.CheckRange(0, 1024);
-    const bool extPalChanged = bgExtPalDirty.CheckRange(0, 64);
-    const bool checkLayers = bgChanged || extPalChanged || (GPU.PaletteDirty & palmask);
+    const bool bgChanged = checkVRAM && bgDirty.CheckRange(0, 1024);
+    const bool extPalChanged = checkVRAM && bgExtPalDirty.CheckRange(0, 64);
+    if (checkVRAM && objExtPalDirty.CheckRange(0, 16))
+        OBJPaletteValid = false;
+    const u8* bgPalette = &GPU.Palette[GPU2D.Num ? 0x400 : 0];
+    const bool paletteChanged = (GPU.PaletteDirty & palmask) &&
+        (!BGPaletteValid || memcmp(BGPalette, bgPalette, 256 * sizeof(u16)) != 0);
+    const bool checkLayers = bgChanged || extPalChanged || paletteChanged;
     for (int layer = 0; checkLayers && layer < 4; layer++)
     {
         const u32* rangeinfo = BGVRAMRange[layer];
@@ -659,7 +680,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         }
         else if (cfg.Type <= 4)
         {
-            if (GPU.PaletteDirty & palmask)
+            if (paletteChanged)
                 layer_pre_dirty |= (1 << layer);
         }
     }
@@ -726,14 +747,11 @@ void GLRenderer2D::UpdateAndRender(int line)
                 continue;
             }
 
-            int start = i * 32;
-            for (;;)
-            {
-                i++;
-                if (i >= texlen) break;
-                if (!bgDirty.Data[i]) break;
-            }
-            int end = i * 32;
+            // Two 512-byte dirty bits per texture row. Trim the outside
+            // rows of each contiguous run without adding more GL calls.
+            int start = i * 32 + __builtin_ctzll(bgDirty.Data[i]) / 2;
+            while (++i < texlen && bgDirty.Data[i]) {}
+            int end = i * 32 - __builtin_clzll(bgDirty.Data[i - 1]) / 2;
 
             glTexSubImage2D(GL_TEXTURE_2D, 0,
                             0, start,
@@ -743,25 +761,12 @@ void GLRenderer2D::UpdateAndRender(int line)
         }
     }
 
-    if ((GPU.PaletteDirty & palmask) || extPalChanged)
+    if (paletteChanged || extPalChanged)
     {
-        memcpy(&TempPalBuffer[0], &GPU.Palette[GPU2D.Num ? 0x400 : 0], 256*2);
-        for (int s = 0; s < 4; s++)
-        {
-            for (int p = 0; p < 16; p++)
-            {
-                u16 *pal = GPU2D.GetBGExtPal(s, p);
-                memcpy(&TempPalBuffer[(1 + ((s*16)+p)) * 256], pal, 256*2);
-            }
-        }
-
         glBindTexture(GL_TEXTURE_2D, PalTex_BG);
-#ifdef __EMSCRIPTEN__
-        rebitTexSubImage2D1555(GL_TEXTURE_2D, 0, 0, 0, 256, 1+(4*16), TempPalBuffer);
-#else
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+(4*16), GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV,
-                        TempPalBuffer);
-#endif
+        UploadPalette(BGPalette, bgPalette, GPU2D.GetBGExtPal(0, 0),
+                      (extPalChanged || !BGPaletteValid) ? 1 + 4*16 : 1);
+        BGPaletteValid = true;
     }
 
     GPU.PaletteDirty &= ~palmask;
@@ -807,19 +812,14 @@ void GLRenderer2D::UpdateAndRender(int line)
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, VRAMTex_OBJ);
 
-        memcpy(&TempPalBuffer[0], &GPU.Palette[GPU2D.Num ? 0x600 : 0x200], 256*2);
-        {
-            u16* pal = GPU2D.GetOBJExtPal();
-            memcpy(&TempPalBuffer[256], pal, 256*16*2);
-        }
-
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, PalTex_OBJ);
-#ifdef __EMSCRIPTEN__
-        rebitTexSubImage2D1555(GL_TEXTURE_2D, 0, 0, 0, 256, 1+16, TempPalBuffer);
-#else
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+16, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, TempPalBuffer);
-#endif
+        const u8* objPalette = &GPU.Palette[GPU2D.Num ? 0x600 : 0x200];
+        if (!OBJPaletteValid || memcmp(OBJPalette, objPalette, 256 * sizeof(u16)) != 0)
+        {
+            UploadPalette(OBJPalette, objPalette, GPU2D.GetOBJExtPal(), OBJPaletteValid ? 1 : 1 + 16);
+            OBJPaletteValid = true;
+        }
 
         PrerenderSprites();
 
@@ -1915,7 +1915,8 @@ void GLRenderer2D::DrawSprites(u32 line)
     static_assert(VRAMDirtyGranularity == 512);
     NonStupidBitField<512> objDirty;
 
-    if (screenon)
+    const bool checkVRAM = screenon && GPU.CheckVRAM2D(GPU2D.Num, true);
+    if (checkVRAM)
     {
         if (GPU2D.Num == 0)
         {
@@ -1935,7 +1936,7 @@ void GLRenderer2D::DrawSprites(u32 line)
     u8* vram = nullptr;
 
     int texlen = (GPU2D.Num ? 256 : 512) >> 6;
-    for (int i = 0; i < texlen; )
+    for (int i = 0; checkVRAM && i < texlen; )
     {
         if (!objDirty.Data[i])
         {
@@ -1943,14 +1944,9 @@ void GLRenderer2D::DrawSprites(u32 line)
             continue;
         }
 
-        int start = i * 32;
-        for (;;)
-        {
-            i++;
-            if (i >= texlen) break;
-            if (!objDirty.Data[i]) break;
-        }
-        int end = i * 32;
+        int start = i * 32 + __builtin_ctzll(objDirty.Data[i]) / 2;
+        while (++i < texlen && objDirty.Data[i]) {}
+        int end = i * 32 - __builtin_clzll(objDirty.Data[i - 1]) / 2;
 
         if (!vram)
         {

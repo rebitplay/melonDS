@@ -98,6 +98,7 @@ GPU::~GPU() noexcept
 
 void GPU::ResetVRAMCache() noexcept
 {
+    VRAMChecked2D = 0;
     for (int i = 0; i < 9; i++)
         VRAMDirty[i] = NonStupidBitField<128*1024/VRAMDirtyGranularity>();
 
@@ -591,6 +592,7 @@ void GPU::MapVRAM_AB(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     u8 oldofs = (oldcnt >> 3) & 0x3;
     u8 ofs = (cnt >> 3) & 0x3;
@@ -655,6 +657,7 @@ void GPU::MapVRAM_CD(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     VRAMSTAT &= ~(1 << (bank-2));
 
@@ -750,6 +753,7 @@ void GPU::MapVRAM_E(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     u32 bankmask = 1 << bank;
 
@@ -818,6 +822,7 @@ void GPU::MapVRAM_FG(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     u8 oldofs = (oldcnt >> 3) & 0x7;
     u8 ofs = (cnt >> 3) & 0x7;
@@ -926,6 +931,7 @@ void GPU::MapVRAM_H(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     u32 bankmask = 1 << bank;
 
@@ -984,6 +990,7 @@ void GPU::MapVRAM_I(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    VRAMChecked2D = 0;
 
     u32 bankmask = 1 << bank;
 

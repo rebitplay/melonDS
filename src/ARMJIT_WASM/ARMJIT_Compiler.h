@@ -33,15 +33,17 @@ class WasmCode
 {
 public:
     std::vector<u8> Bytes;
+    u32 ReadLocals = 0;
+    u32 WrittenLocals = 0;
 
     void Byte(u8 b) { Bytes.push_back(b); }
     void U32(u32 v);  // unsigned LEB128
     void S32(s32 v);  // signed LEB128
     void S64(s64 v);  // signed LEB128
 
-    void LocalGet(u32 i) { Byte(0x20); U32(i); }
-    void LocalSet(u32 i) { Byte(0x21); U32(i); }
-    void LocalTee(u32 i) { Byte(0x22); U32(i); }
+    void LocalGet(u32 i) { ReadLocals |= 1u << i; Byte(0x20); U32(i); }
+    void LocalSet(u32 i) { WrittenLocals |= 1u << i; Byte(0x21); U32(i); }
+    void LocalTee(u32 i) { WrittenLocals |= 1u << i; Byte(0x22); U32(i); }
     void I32Const(s32 v) { Byte(0x41); S32(v); }
     void I64Const(s64 v) { Byte(0x42); S64(v); }
     void I32Load(u32 offset) { Byte(0x28); U32(2); U32(offset); }
@@ -131,7 +133,6 @@ private:
     bool CPSRDirty = false;
     bool IrregularCycles = false;
     bool Exit = false;
-    bool BlockNeedsTCM = false;
     bool LoadCyclesAfterJump = false; // A_Comp_LDM_STM: the block transfer leaves the cycles to it
 
     CompileFunc GetCompileFunc() const;
@@ -145,9 +146,9 @@ private:
     // a call into C++: the cycles the block has counted so far go to the CPU first (EmitCall)
     void EmitCall(u32 import);
     void FlushCycles();
-    // the ARM9's ITCM size and DTCM base and mask into locals (they change only through CP15
-    // writes, which the interpreter makes)
-    void LoadTCM();
+    void PushExitCycles();
+    void LoadCPULocal(WasmCode& out, u32 local, u32 offset);
+    void LoadTCM(WasmCode& out, u32 mask);
 
     void PushCPU();           // the CPU's address, a constant
     void LoadCPSR();

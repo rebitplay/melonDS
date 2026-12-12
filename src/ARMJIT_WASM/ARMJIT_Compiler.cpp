@@ -108,6 +108,7 @@ void DeInit() {}
 using Platform::Log;
 using Platform::LogLevel;
 using namespace WasmLocals;
+static_assert(LocalI64 < 32, "WasmCode tracks all locals with 32-bit masks");
 
 // Guest registers get a local each, so the cache never has to evict one.
 template <>
@@ -116,6 +117,28 @@ const int RegisterCache<Compiler, int>::NativeRegAllocOrder[] =
      LocalR0 + 8, LocalR0 + 9, LocalR0 + 10, LocalR0 + 11, LocalR0 + 12, LocalR0 + 13, LocalR0 + 14, LocalR0 + 15};
 template <>
 const int RegisterCache<Compiler, int>::NativeRegsAvailable = 16;
+
+// The native allocator ranks eviction candidates by rescanning the rest
+// of the block at every instruction. All 16 guest registers fit in Wasm.
+// Preserve its unload order, then load mandatory before optional operands.
+template <>
+void RegisterCache<Compiler, int>::Prepare(bool thumb, int i)
+{
+    const auto& op = Instrs[i];
+    if (LoadedRegs & (1 << 15)) UnloadRegister(15);
+    LiteralsLoaded &= ~op.Info.DstRegs;
+    for (int reg : BitSet16(LoadedRegs & ~op.FutureRegs))
+        UnloadRegister(reg);
+
+    const u16 src = op.Info.SrcRegs;
+    const u16 required = ((src & PCAllocatableAsSrc) | op.Info.DstRegs) & ~op.Info.NotStrictlyNeeded;
+    const u16 optional = op.Info.NotStrictlyNeeded & op.FutureRegs;
+    const u16 needValue = (thumb || op.Cond() >= 0xE) ? src : 0xFFFF;
+    for (u16 mask : {required, optional})
+        for (int reg : BitSet16(mask & ~LoadedRegs))
+            LoadRegister(reg, needValue & (1 << reg));
+    DirtyRegs |= LoadedRegs & op.Info.DstRegs & 0x7FFF;
+}
 
 // After this many blocks the cache is reset, as the native back ends do when their code memory
 // runs low: each block keeps a compiled module alive.
@@ -248,11 +271,16 @@ void Compiler::SaveReg(int reg, int local)
     Code.I32Store(OffR + reg * 4);
 }
 
+void Compiler::LoadCPULocal(WasmCode& out, u32 local, u32 offset)
+{
+    out.I32Const(static_cast<s32>(reinterpret_cast<uintptr_t>(CurCPU)));
+    out.I32Load(offset);
+    out.LocalSet(local);
+}
+
 void Compiler::LoadCPSR()
 {
-    PushCPU();
-    Code.I32Load(OffCPSR);
-    Code.LocalSet(LocalCPSR);
+    LoadCPULocal(Code, LocalCPSR, OffCPSR);
     CPSRDirty = false;
 }
 
@@ -319,6 +347,9 @@ void Compiler::CallFunc(void (*func)(ARM*))
 // the CPU's cycles; return the final delta directly to the dispatcher.
 void Compiler::FlushCycles()
 {
+    // A Wasm local starts at zero. Once written, stay conservative across
+    // conditionals: a flush on one path need not execute on the other.
+    if (!(Code.WrittenLocals & (1u << LocalCycles))) return;
     PushCPU();
     PushCPU();
     Code.I32Load(OffCycles);
@@ -336,19 +367,27 @@ void Compiler::EmitCall(u32 import)
     Code.Call(import);
 }
 
-void Compiler::LoadTCM()
+void Compiler::PushExitCycles()
 {
-    if (Num != 0)
+    if (!(Code.WrittenLocals & (1u << LocalCycles)))
+    {
+        Code.I32Const(ConstantCycles);
         return;
-    PushCPU();
-    Code.I32Load(offsetof(ARMv5, ITCMSize));
-    Code.LocalSet(LocalITCMSize);
-    PushCPU();
-    Code.I32Load(offsetof(ARMv5, DTCMMask));
-    Code.LocalSet(LocalDTCMMask);
-    PushCPU();
-    Code.I32Load(offsetof(ARMv5, DTCMBase));
-    Code.LocalSet(LocalDTCMBase);
+    }
+    Code.LocalGet(LocalCycles);
+    if (ConstantCycles)
+    {
+        Code.I32Const(ConstantCycles);
+        Code.Op(W_I32Add);
+    }
+}
+
+void Compiler::LoadTCM(WasmCode& out, u32 mask)
+{
+    if (Num != 0) return;
+    if (mask & (1u << LocalITCMSize)) LoadCPULocal(out, LocalITCMSize, offsetof(ARMv5, ITCMSize));
+    if (mask & (1u << LocalDTCMMask)) LoadCPULocal(out, LocalDTCMMask, offsetof(ARMv5, DTCMMask));
+    if (mask & (1u << LocalDTCMBase)) LoadCPULocal(out, LocalDTCMBase, offsetof(ARMv5, DTCMBase));
 }
 
 void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
@@ -361,8 +400,8 @@ void Compiler::Comp_CallInterpreter(void (*func)(ARM*))
     Code.I32Load(OffCPSR);
     Code.LocalSet(LocalCPSR);
     // and the TCM layout (only CP15 MCR can change ITCM/DTCM)
-    if (BlockNeedsTCM && !Thumb && CurInstr.Info.Kind == ARMInstrInfo::ak_MCR)
-        LoadTCM();
+    if (!Thumb && CurInstr.Info.Kind == ARMInstrInfo::ak_MCR)
+        LoadTCM(Code, ~0u);
 }
 
 void Compiler::Comp_Condition(u32 cond)
@@ -518,8 +557,7 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
         PushCPU();
         Code.LocalGet(LocalCPSR);
         Code.I32Store(OffCPSR);
-        Comp_AddCycles(ConstantCycles);
-        Code.LocalGet(LocalCycles);
+        PushExitCycles();
         Code.Return();
     }
 }
@@ -944,6 +982,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     }
 
     Code.Bytes.clear();
+    Code.ReadLocals = Code.WrittenLocals = 0;
     Imports.clear();
     ImportTypes.clear();
     ConstantCycles = 0;
@@ -954,29 +993,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
     RegCache = RegisterCache<Compiler, int>(this, instrs, instrsCount);
 
-    LoadCPSR();
-    // ARM9 TCM locals are needed for inline memory accesses and inline register jumps (Comp_JumpToRegInline)
-    BlockNeedsTCM = false;
-    if (Num == 0)
-    {
-        BlockNeedsTCM = hasMemoryInstr;
-        for (int i = 0; !BlockNeedsTCM && i < instrsCount; i++)
-        {
-            const u16 k = instrs[i].Info.Kind;
-            if (Thumb)
-            {
-                if (k == ARMInstrInfo::tk_BX || k == ARMInstrInfo::tk_BLX_REG)
-                    BlockNeedsTCM = true;
-            }
-            else if (k == ARMInstrInfo::ak_BX || k == ARMInstrInfo::ak_BLX_REG
-                || (k <= ARMInstrInfo::ak_CMN_IMM && ((instrs[i].Instr >> 12) & 0xF) == 15))
-            {
-                BlockNeedsTCM = true;
-            }
-        }
-        if (BlockNeedsTCM)
-            LoadTCM();
-    }
+    CPSRDirty = false;
 
     for (int i = 0; i < instrsCount; i++)
     {
@@ -1114,8 +1131,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
     RegCache.Flush();
     SaveCPSR();
-    Comp_AddCycles(ConstantCycles);
-    Code.LocalGet(LocalCycles);
+    PushExitCycles();
     Code.End();
 
     // the module: the function types, the memory and the called functions as imports, the
@@ -1192,6 +1208,10 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     body.Byte(0x7F);
     body.U32(1);
     body.Byte(0x7E);
+    // Generate the prologue last. A literal or I/O access may not read
+    // any TCM locals, and some blocks never touch the status register.
+    if (Code.ReadLocals & (1u << LocalCPSR)) LoadCPULocal(body, LocalCPSR, OffCPSR);
+    LoadTCM(body, Code.ReadLocals);
     body.Bytes.insert(body.Bytes.end(), Code.Bytes.begin(), Code.Bytes.end());
     auto& code = ScratchCode;
     code.Bytes.clear();

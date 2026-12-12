@@ -913,6 +913,7 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete)
         Log(LogLevel::Error, "GPU_OpenGL: !!! READING VRAM AS IT IS BEING CAPTURED TO\n");
 
     u8* vram = GPU.VRAM[bank];
+    GPU.VRAMChecked2D = 0;
 
     glDisable(GL_DITHER);
 

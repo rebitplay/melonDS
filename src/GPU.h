@@ -281,6 +281,7 @@ public:
         if (VRAMMap_LCDC & (1<<bank))
         {
             *(T*)&VRAM[bank][addr] = val;
+            VRAMChecked2D = 0;
             VRAMDirty[bank][addr / VRAMDirtyGranularity] = true;
         }
     }
@@ -309,6 +310,7 @@ public:
     template<typename T>
     void WriteVRAM_ABG(u32 addr, T val)
     {
+        VRAMChecked2D = 0;
         u32 mask = VRAMMap_ABG[(addr >> 14) & 0x1F];
 
         if (mask & (1<<0))
@@ -370,6 +372,7 @@ public:
     template<typename T>
     void WriteVRAM_AOBJ(u32 addr, T val)
     {
+        VRAMChecked2D = 0;
         u32 mask = VRAMMap_AOBJ[(addr >> 14) & 0xF];
 
         if (mask & (1<<0))
@@ -419,6 +422,7 @@ public:
     template<typename T>
     void WriteVRAM_BBG(u32 addr, T val)
     {
+        VRAMChecked2D = 0;
         u32 mask = VRAMMap_BBG[(addr >> 14) & 0x7];
 
         if (mask & (1<<2))
@@ -457,6 +461,7 @@ public:
     template<typename T>
     void WriteVRAM_BOBJ(u32 addr, T val)
     {
+        VRAMChecked2D = 0;
         u32 mask = VRAMMap_BOBJ[(addr >> 14) & 0x7];
 
         if (mask & (1<<3))
@@ -486,6 +491,7 @@ public:
     template<typename T>
     void WriteVRAM_ARM7(u32 addr, T val)
     {
+        VRAMChecked2D = 0;
         u32 mask = VRAMMap_ARM7[(addr >> 17) & 0x1];
 
         if (mask & (1<<2)) *(T*)&VRAM_C[addr & 0x1FFFF] = val;
@@ -672,6 +678,18 @@ public:
     melonDS::GPU2D GPU2D_A;
     melonDS::GPU2D GPU2D_B;
     melonDS::GPU3D GPU3D;
+
+    // The GL engines inspect VRAM for both backgrounds and sprites on each
+    // scanline. A write, remap or capture invalidates all four checks. The
+    // per-bank dirty bits still decide what actually needs to be refreshed.
+    u8 VRAMChecked2D = 0;
+    bool CheckVRAM2D(u32 engine, bool sprites) noexcept
+    {
+        const u8 bit = 1 << (engine + (sprites ? 2 : 0));
+        if (VRAMChecked2D & bit) return false;
+        VRAMChecked2D |= bit;
+        return true;
+    }
 
     NonStupidBitField<128*1024/VRAMDirtyGranularity> VRAMDirty[9] {};
     VRAMTrackingSet<512*1024, 16*1024> VRAMDirty_ABG {};

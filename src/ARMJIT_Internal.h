@@ -63,6 +63,9 @@ struct FetchedInstr
 
     u8 BranchFlags;
     u8 SetFlags;
+#ifdef __wasm__
+    u16 FutureRegs; // registers used from here to the end of this block
+#endif
     u32 Instr;
     u32 Addr;
 
