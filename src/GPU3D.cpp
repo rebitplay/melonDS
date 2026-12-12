@@ -2357,8 +2357,7 @@ void GPU3D::FinishWork(s32 cycles) noexcept
 
 void GPU3D::Run() noexcept
 {
-    if (!GeometryEnabled || FlushRequest ||
-        (CmdPIPE.IsEmpty() && !(GXStat & (1<<27))))
+    if (IsIdle())
     {
         Timestamp = NDS.ARM9Timestamp >> NDS.ARM9ClockShift;
         return;

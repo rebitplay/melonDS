@@ -63,7 +63,8 @@ private:
         u32 RenderKey {};
 
         GLuint TexID {};
-        u32 TexRepeat {};
+        u8 TexRepeat {};
+        TextureAlpha Alpha = TextureAlpha::Mixed;
     };
 
     //GLCompositor CurGLCompositor;

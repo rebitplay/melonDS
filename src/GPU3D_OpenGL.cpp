@@ -535,6 +535,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
     u32 curtexpal = 0;
     GLuint curtexid = 0;
     u32 curtexlayer = (u32)-1;
+    TextureAlpha curalpha = TextureAlpha::Mixed;
 
     for (int i = 0; i < npolys; i++)
     {
@@ -558,6 +559,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
 
         if ((texparam != curtexparam) || (texpal != curtexpal))
         {
+            curalpha = TextureAlpha::Mixed;
             u32 textype = (texparam >> 26) & 0x7;
             if (TexEnable && (textype != 0))
             {
@@ -602,7 +604,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                 else
                 {
                     u32* halp;
-                    Texcache.GetTexture(texparam, texpal, curtexid, curtexlayer, halp);
+                    curalpha = Texcache.GetTexture<true>(texparam, texpal, curtexid, curtexlayer, halp);
                     curtexlayer |= 0xFFFF0000;
                 }
             }
@@ -619,6 +621,10 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
 
         rp->TexID = curtexid;
         rp->TexRepeat = (poly->TexParam >> 16) & 0xF;
+        // Full-alpha modulation (including toon) preserves texture alpha.
+        // Decals, shadows and reduced vertex alpha keep their original passes.
+        rp->Alpha = (alpha == 31 && poly->Type != 1 && !(polyattr & (1 << 4)))
+            ? curalpha : TextureAlpha::Mixed;
 
         // assemble vertices
         if (poly->Type == 1) // line
@@ -860,6 +866,7 @@ int GLRenderer3D::RenderPolygonBatch(int i) const
         if (cur_rp->RenderKey != renderkey) break;
         if (cur_rp->TexID != texid) break;
         if (cur_rp->TexRepeat != texrepeat) break;
+        if (cur_rp->Alpha != rp->Alpha) break;
 
         numpolys++;
         numindices += cur_rp->NumIndices;
@@ -982,6 +989,24 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
     if (NumOpaqueFinalPolys > -1)
     {
+        // Draw the opaque part in place. Binary alpha leaves no fragments for
+        // the translucent shader, so adjacent matching polygons can batch. A
+        // mixed polygon still needs its own translucent draw before the next.
+        auto drawOpaquePart = [&](int i, u32 polyid) -> int {
+            setMode(RenderMode_Opaque);
+            glDisable(GL_BLEND);
+            glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+            glStencilFunc(GL_ALWAYS, polyid, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            glStencilMask(0xFF);
+            glDepthMask(GL_TRUE);
+            if (PolygonList[i].Alpha == TextureAlpha::Binary)
+                return RenderPolygonBatch(i);
+            RenderSinglePolygon(i);
+            return 0;
+        };
+
         // pass 2: if needed, render translucent pixels that are against background pixels
         // when background alpha is zero, those need to be rendered with blending disabled
 
@@ -1015,9 +1040,9 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                 }
                 else if (rp->PolyData->Translucent)
                 {
-                    bool needopaque = ((rp->PolyData->Attr & 0x001F0000) == 0x001F0000);
-
-                    u32 polyattr = rp->PolyData->Attr;
+                    const u32 polyattr = rp->PolyData->Attr;
+                    const bool needopaque = (polyattr & 0x001F0000) == 0x001F0000
+                        && rp->Alpha != TextureAlpha::NoOpaque;
                     u32 polyid = (polyattr >> 24) & 0x3F;
 
                     if (polyattr & (1<<14))
@@ -1027,20 +1052,13 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     if (needopaque)
                     {
-                        setMode(RenderMode_Opaque);
-
+                        const int done = drawOpaquePart(i, polyid);
+                        if (done) { i += done; continue; }
+                    }
+                    else if (rp->Alpha == TextureAlpha::NoOpaque)
+                    {
+                        // Keep the clear-plane blend state even after a shadow.
                         glDisable(GL_BLEND);
-                        glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
-
-                        // set stencil to the polygon's ID
-                        glStencilFunc(GL_ALWAYS, polyid, 0xFF);
-                        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                        glStencilMask(0xFF);
-
-                        glDepthMask(GL_TRUE);
-
-                        RenderSinglePolygon(i);
                     }
 
                     setMode(RenderMode_Translucent);
@@ -1127,9 +1145,9 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
             }
             else if (rp->PolyData->Translucent)
             {
-                bool needopaque = ((rp->PolyData->Attr & 0x001F0000) == 0x001F0000);
-
-                u32 polyattr = rp->PolyData->Attr;
+                const u32 polyattr = rp->PolyData->Attr;
+                const bool needopaque = (polyattr & 0x001F0000) == 0x001F0000
+                    && rp->Alpha != TextureAlpha::NoOpaque;
                 u32 polyid = (polyattr >> 24) & 0x3F;
 
                 if (polyattr & (1<<14))
@@ -1139,20 +1157,8 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                 if (needopaque)
                 {
-                    setMode(RenderMode_Opaque);
-
-                    glDisable(GL_BLEND);
-                    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    AttrMask(GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
-
-                    // set stencil to polyID
-                    glStencilFunc(GL_ALWAYS, polyid, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                    glStencilMask(0xFF);
-
-                    glDepthMask(GL_TRUE);
-
-                    RenderSinglePolygon(i);
+                    const int done = drawOpaquePart(i, polyid);
+                    if (done) { i += done; continue; }
                 }
 
                 setMode(RenderMode_Translucent);

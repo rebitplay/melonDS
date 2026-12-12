@@ -40,6 +40,10 @@ void ConvertAXIYTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAdd
 template <int outputFmt, int colorBits>
 void ConvertNColorsTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAddr, bool color0Transparent, GPU& gpu);
 
+// With nearest filtering, transparent texels never contribute to either
+// color pass. Mixed also covers formats for which we haven't checked.
+enum class TextureAlpha : u8 { Mixed, Binary, NoOpaque };
+
 template <typename TexLoaderT, typename TexHandleT>
 class Texcache
 {
@@ -163,7 +167,8 @@ public:
         return false;
     }
 
-    void GetTexture(u32 texParam, u32 palBase, TexHandleT& textureHandle, u32& layer, u32*& helper)
+    template <bool CheckAlpha = false>
+    TextureAlpha GetTexture(u32 texParam, u32 palBase, TexHandleT& textureHandle, u32& layer, u32*& helper)
     {
         // remove sampling and texcoord gen params
         texParam &= ~0xC00F0000;
@@ -187,7 +192,7 @@ public:
             textureHandle = it->second.Texture.TextureID;
             layer = it->second.Texture.Layer;
             helper = &it->second.LastVariant;
-            return;
+            return it->second.Alpha;
         }
 
         u32 widthLog2 = (texParam >> 20) & 0x7;
@@ -294,12 +299,28 @@ public:
 
         entry.Texture = storagePlace;
 
+        // A3I5 and A5I3 are the only formats that can require both passes.
+        // Inspect RGB6A5 once per decode, never per polygon or per frame.
+        if (CheckAlpha && (fmt == 1 || fmt == 6))
+        {
+            bool opaque = false, fractional = false;
+            for (u32 i = 0; i < width * height; ++i)
+            {
+                const u32 alpha = DecodingBuffer[i] >> 24;
+                if (alpha == 31) opaque = true;
+                else if (alpha != 0) fractional = true;
+                if (opaque && fractional) break;
+            }
+            if (!fractional) entry.Alpha = TextureAlpha::Binary;
+            else if (!opaque) entry.Alpha = TextureAlpha::NoOpaque;
+        }
         TexLoader.UploadTexture(storagePlace.TextureID, width, height, storagePlace.Layer, DecodingBuffer);
         //printf("using storage place %d %d | %d %d (%d)\n", width, height, storagePlace.TexArrayIdx, storagePlace.LayerIdx, array.ImageDescriptor);
 
         textureHandle = storagePlace.TextureID;
         layer = storagePlace.Layer;
         helper = &Cache.emplace(std::make_pair(key, entry)).first->second.LastVariant;
+        return entry.Alpha;
     }
 
     void Reset()
@@ -333,6 +354,7 @@ private:
         u32 TextureRAMStart[2] {}, TextureRAMSize[2] {};
         u32 TexPalStart {}, TexPalSize {};
         u8 WidthLog2 {}, HeightLog2 {};
+        TextureAlpha Alpha = TextureAlpha::Mixed;
         TexArrayEntry Texture {};
 
         u64 TextureHash[2] {};

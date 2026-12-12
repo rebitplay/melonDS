@@ -857,6 +857,14 @@ u64 NDS::NextTarget()
     if (minEvent < max + kIterationCycleMargin)
         return minEvent;
 
+    // When both cores are waiting for an interrupt, a slice just advances
+    // timestamps. Merge those slices only if nothing can wake either CPU
+    // before the scheduled event. Leave DMA, geometry and timer work alone.
+    if (ARM9.Halted == 1 && ARM7.Halted == 1 && !CPUStop && ConsoleType == 0
+        && minEvent != UINT64_MAX && minEvent <= TimerDue[0] && minEvent <= TimerDue[1]
+        && !HaltInterrupted(0) && !HaltInterrupted(1) && GPU.GPU3D.IsIdle())
+        return minEvent;
+
     return max;
 }
 
