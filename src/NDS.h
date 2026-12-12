@@ -498,6 +498,7 @@ public: // TODO: Encapsulate the rest of these members
     virtual void ARM7IOWrite32(u32 addr, u32 val);
 
 #ifdef JIT_ENABLED
+    bool ARM9MathTransfer(u32 addr, u64* words, u32 count, bool write) noexcept;
     [[nodiscard]] bool IsJITEnabled() const noexcept { return EnableJIT; }
     void SetJITArgs(std::optional<JITArgs> args) noexcept;
 #else

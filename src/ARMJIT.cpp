@@ -197,6 +197,13 @@ template <bool Write, int ConsoleType>
 void SlowBlockTransfer9(u32 addr, u64* data, u32 num, ARMv5* cpu)
 {
     addr &= ~0x3;
+#ifdef __wasm__
+    // Both math transfers fit in a single CP15 page. Never bypass a TCM overlay.
+    if (ConsoleType == 0 && (addr >> 12) == 0x4000 && addr >= cpu->ITCMSize
+        && (addr & cpu->DTCMMask) != cpu->DTCMBase
+        && cpu->NDS.ARM9MathTransfer(addr, data, num, Write))
+        return;
+#endif
     for (u32 i = 0; i < num; i++)
     {
         if (Write)

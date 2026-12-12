@@ -618,6 +618,48 @@ void ARM::CheckGdbIncoming()
     GdbCheckA();
 }
 
+#ifdef JIT_ENABLED
+template <u32 Num>
+static inline bool DispatchBlock(ARM* cpu, NDS& nds)
+{
+    const u32 pc = cpu->R[15] - ((cpu->CPSR & 0x20) ? 2 : 4);
+    ARMJIT& jit = nds.JIT;
+    JitBlockEntry block;
+#ifdef REBIT_JIT_NDS_ONLY
+    // IRQs switch frequently between game code and the small fixed regions.
+    // Use the live tables so writes that invalidate code take effect immediately.
+    if (Num == 0 && pc < nds.ARM9.ITCMSize)
+        block = jit.LookUpBlock(0, jit.FastBlockLookupITCM, pc & (ITCMPhysicalSize - 1), pc);
+    else if ((pc >> 24) == 2 && (Num || (pc & nds.ARM9.DTCMMask) != nds.ARM9.DTCMBase))
+        block = jit.LookUpBlock(Num, jit.FastBlockLookupMainRAM, pc & nds.MainRAMMask, pc);
+    else if (Num == 1 && (pc & 0xFF800000) == 0x03800000)
+        block = jit.LookUpBlock(1, jit.FastBlockLookupARM7WRAM, pc & (ARM7WRAMSize - 1), pc);
+    else if (Num == 1 && pc < ARM7BIOSSize)
+        block = jit.LookUpBlock(1, jit.FastBlockLookupARM7BIOS, pc, pc);
+    else if (Num == 0 && (pc & 0xFFFFF000) == 0xFFFF0000 && (pc & nds.ARM9.DTCMMask) != nds.ARM9.DTCMBase)
+        block = jit.LookUpBlock(0, jit.FastBlockLookupARM9BIOS, pc & 0xFFF, pc);
+    else
+#endif
+    {
+        // The fast paths above don't evict the previous mapping. Re-resolve
+        // dynamic mappings (notably shared WRAM) instead of trusting it.
+#ifdef REBIT_JIT_NDS_ONLY
+        constexpr bool resolve = true;
+#else
+        const bool resolve = pc < cpu->FastBlockLookupStart || pc >= cpu->FastBlockLookupStart + cpu->FastBlockLookupSize;
+#endif
+        if (resolve && !jit.SetupExecutableRegion(Num, pc, cpu->FastBlockLookup, cpu->FastBlockLookupStart, cpu->FastBlockLookupSize))
+            return false;
+        block = jit.LookUpBlock(Num, cpu->FastBlockLookup, pc - cpu->FastBlockLookupStart, pc);
+    }
+    if (block)
+        ARM_Dispatch(cpu, block);
+    else
+        jit.CompileBlock(cpu);
+    return true;
+}
+#endif
+
 template <CPUExecuteMode mode>
 void ARMv5::Execute()
 {
@@ -648,22 +690,12 @@ void ARMv5::Execute()
 #ifdef JIT_ENABLED
         if constexpr (mode == CPUExecuteMode::JIT)
         {
-            u32 instrAddr = R[15] - ((CPSR&0x20)?2:4);
-
-            if ((instrAddr < FastBlockLookupStart || instrAddr >= (FastBlockLookupStart + FastBlockLookupSize))
-                && !NDS.JIT.SetupExecutableRegion(0, instrAddr, FastBlockLookup, FastBlockLookupStart, FastBlockLookupSize))
+            if (!DispatchBlock<0>(this, NDS))
             {
                 NDS.ARM9Timestamp = NDS.ARM9Target;
                 Log(LogLevel::Error, "ARMv5 PC in non executable region %08X\n", R[15]);
                 return;
             }
-
-            JitBlockEntry block = NDS.JIT.LookUpBlock(0, FastBlockLookup,
-                instrAddr - FastBlockLookupStart, instrAddr);
-            if (block)
-                ARM_Dispatch(this, block);
-            else
-                NDS.JIT.CompileBlock(this);
 
             if (StopExecution)
             {
@@ -788,22 +820,12 @@ void ARMv4::Execute()
 #ifdef JIT_ENABLED
         if constexpr (mode == CPUExecuteMode::JIT)
         {
-            u32 instrAddr = R[15] - ((CPSR&0x20)?2:4);
-
-            if ((instrAddr < FastBlockLookupStart || instrAddr >= (FastBlockLookupStart + FastBlockLookupSize))
-                && !NDS.JIT.SetupExecutableRegion(1, instrAddr, FastBlockLookup, FastBlockLookupStart, FastBlockLookupSize))
+            if (!DispatchBlock<1>(this, NDS))
             {
                 NDS.ARM7Timestamp = NDS.ARM7Target;
                 Log(LogLevel::Error, "ARMv4 PC in non executable region %08X\n", R[15]);
                 return;
             }
-
-            JitBlockEntry block = NDS.JIT.LookUpBlock(1, FastBlockLookup,
-                instrAddr - FastBlockLookupStart, instrAddr);
-            if (block)
-                ARM_Dispatch(this, block);
-            else
-                NDS.JIT.CompileBlock(this);
 
             if (StopExecution)
             {

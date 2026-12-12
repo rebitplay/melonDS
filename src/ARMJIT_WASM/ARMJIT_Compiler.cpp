@@ -90,7 +90,9 @@ EM_JS(void, rebit_jit_reset, (), {
 
 extern "C" void ARM_Dispatch(melonDS::ARM* cpu, melonDS::JitBlockEntry entry)
 {
-    reinterpret_cast<void (*)(melonDS::ARM*)>(entry)(cpu);
+    // Helpers can change Cycles, so read it only after the block returns.
+    const int remaining = reinterpret_cast<int (*)(melonDS::ARM*)>(entry)(cpu);
+    cpu->Cycles += remaining;
 }
 
 namespace melonDS
@@ -196,10 +198,10 @@ struct FuncType
 };
 const FuncType FuncTypes[] =
 {
-    {1, false}, // Type_Void1: the block itself, interpreter handlers
+    {1, false}, // Type_Void1: interpreter handlers
     {2, true},  // Type_I32_2: SlowRead9(addr, cpu)
     {3, false}, // Type_Void3: SlowWrite9(addr, cpu, val), SlowBlockTransfer7(addr, data, num)
-    {1, true},  // Type_I32_1: SlowRead7(addr)
+    {1, true},  // Type_I32_1: the block itself, SlowRead7(addr)
     {2, false}, // Type_Void2: SlowWrite7(addr, val)
     {4, false}, // Type_Void4: SlowBlockTransfer9(addr, data, num, cpu)
 };
@@ -313,8 +315,8 @@ void Compiler::CallFunc(void (*func)(ARM*))
     EmitCall(ImportFunc(static_cast<u32>(reinterpret_cast<uintptr_t>(func)), Type_Void1));
 }
 
-// The block counts its cycles in a local and adds them to the CPU's before anything that may read or
-// change them (a call into C++, the block's exit): a load and a store per call, not per instruction.
+// Count cycles locally. Flush before a C++ call that may read or change
+// the CPU's cycles; return the final delta directly to the dispatcher.
 void Compiler::FlushCycles()
 {
     PushCPU();
@@ -517,7 +519,7 @@ void Compiler::Comp_SpecialBranchBehaviour(bool taken)
         Code.LocalGet(LocalCPSR);
         Code.I32Store(OffCPSR);
         Comp_AddCycles(ConstantCycles);
-        FlushCycles();
+        Code.LocalGet(LocalCycles);
         Code.Return();
     }
 }
@@ -1113,7 +1115,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     RegCache.Flush();
     SaveCPSR();
     Comp_AddCycles(ConstantCycles);
-    FlushCycles();
+    Code.LocalGet(LocalCycles);
     Code.End();
 
     // the module: the function types, the memory and the called functions as imports, the
@@ -1172,7 +1174,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
     auto& functions = ScratchFunctions;
     functions.Bytes.clear();
     functions.U32(1);
-    functions.U32(Type_Void1);
+    functions.U32(Type_I32_1);
     Section(module, 3, functions);
 
     auto& exports = ScratchExports;

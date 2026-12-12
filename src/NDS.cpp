@@ -17,6 +17,7 @@
 */
 
 #include <assert.h>
+#include <cmath>
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -1933,6 +1934,44 @@ void NDS::DivDone(u32 param)
         DivCnt |= 0x4000;
 }
 
+#ifdef JIT_ENABLED
+// The SDK saves and restores both math units on a thread switch. A JIT
+// block transfer accesses all its words at the same CPU timestamp. Repeated
+// writes restart the same event with the same delay; only the last survives.
+bool NDS::ARM9MathTransfer(u32 addr, u64* words, u32 count, bool write) noexcept
+{
+    if (addr == 0x04000290 && count == 4)
+    {
+        if (write)
+        {
+            DivNumerator[0] = words[0]; DivNumerator[1] = words[1];
+            DivDenominator[0] = words[2]; DivDenominator[1] = words[3];
+            StartDiv();
+        }
+        else
+        {
+            words[0] = DivNumerator[0]; words[1] = DivNumerator[1];
+            words[2] = DivDenominator[0]; words[3] = DivDenominator[1];
+        }
+        return true;
+    }
+    if (addr == 0x040002B8 && count == 2)
+    {
+        if (write)
+        {
+            SqrtVal[0] = words[0]; SqrtVal[1] = words[1];
+            StartSqrt();
+        }
+        else
+        {
+            words[0] = SqrtVal[0]; words[1] = SqrtVal[1];
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+
 void NDS::StartDiv()
 {
     CancelEvent(Event_Div);
@@ -1940,45 +1979,19 @@ void NDS::StartDiv()
     ScheduleEvent(Event_Div, false, ((DivCnt&0x3)==0) ? 18:34, 0, 0);
 }
 
-// http://stackoverflow.com/questions/1100090/looking-for-an-efficient-integer-square-root-algorithm-for-arm-thumb2
 void NDS::SqrtDone(u32 param)
 {
-    u64 val;
-    u32 res = 0;
-    u64 rem = 0;
-    u64 prod = 0;
-    u32 nbits, topshift;
-
     SqrtCnt &= ~0x8000;
+    u64 val = SqrtVal[0];
+    if (SqrtCnt & 1) val |= (u64)SqrtVal[1] << 32;
 
-    if (SqrtCnt & 0x0001)
-    {
-        val = *(u64*)&SqrtVal[0];
-        nbits = 32;
-        topshift = 62;
-    }
-    else
-    {
-        val = (u64)SqrtVal[0]; // 32bit
-        nbits = 16;
-        topshift = 30;
-    }
-
-    for (u32 i = 0; i < nbits; i++)
-    {
-        rem = (rem << 2) + ((val >> topshift) & 0x3);
-        val <<= 2;
-        res <<= 1;
-
-        prod = ((u64)res << 1) + 1;
-        if (rem >= prod)
-        {
-            rem -= prod;
-            res++;
-        }
-    }
-
-    SqrtRes = res;
+    // A double estimate is within one integer even at UINT64_MAX. Check
+    // the exact square, including rounding up to 2^32 (which cannot square
+    // in u64). The hardware result is floor(sqrt(val)), never approximate.
+    u64 root = (u64)std::sqrt((double)val);
+    if (root > UINT32_MAX || root * root > val) --root;
+    else if (root < UINT32_MAX && (root + 1) * (root + 1) <= val) ++root;
+    SqrtRes = (u32)root;
 }
 
 void NDS::StartSqrt()

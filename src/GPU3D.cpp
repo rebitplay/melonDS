@@ -1106,8 +1106,21 @@ void GPU3D::SubmitPolygon() noexcept
         {
             posX = vtx->Position[0] + w;
             posY = -vtx->Position[1] + w;
-            u32 den = w;
+            // When the DS doesn't truncate W, the low-resolution quotient
+            // is exactly the high-resolution one without the four low bits.
+            // Bound both numerators so even a 511-wide viewport fits in u32.
+            if (w <= 0xFFFF && (posX | posY) <= 0x1FFFF)
+            {
+                const u32 x = ((posX * Viewport[4]) << 3) / w + (Viewport[0] << 4);
+                const u32 y = ((posY * Viewport[5]) << 3) / w + (Viewport[3] << 4);
+                vtx->HiresPosition[0] = x & 0x1FFF;
+                vtx->HiresPosition[1] = y & 0xFFF;
+                vtx->FinalPosition[0] = (x >> 4) & 0x1FF;
+                vtx->FinalPosition[1] = (y >> 4) & 0xFF;
+                continue;
+            }
 
+            u32 den = w;
             if (w > 0xFFFF)
             {
                 posX >>= 1;
@@ -1257,7 +1270,7 @@ void GPU3D::SubmitPolygon() noexcept
     u32 vtop = 0, vbot = 0;
     s32 ytop = 192, ybot = 0;
     s32 xtop = 256, xbot = 0;
-    u32 wsize = 0;
+    u32 wbits = 0;
 
     for (int i = 0; i < nverts; i++)
     {
@@ -1279,9 +1292,10 @@ void GPU3D::SubmitPolygon() noexcept
         u32 w = (u32)vtx->Position[3];
         if (w == 0) poly->Degenerate = true;
 
-        while ((w >> wsize) && (wsize < 32))
-            wsize += 4;
+        wbits |= w;
     }
+    // One width for the whole polygon, rounded up to the next nibble.
+    const u32 wsize = wbits ? 32 - (__builtin_clz(wbits) & ~3u) : 0;
 
     poly->VTop = vtop; poly->VBottom = vbot;
     poly->YTop = ytop; poly->YBottom = ybot;

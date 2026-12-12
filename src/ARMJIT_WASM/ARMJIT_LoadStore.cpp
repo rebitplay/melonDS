@@ -8,6 +8,8 @@
 */
 #include "ARMJIT_Compiler.h"
 
+#include <cstring>
+
 #include "../ARM.h"
 #include "../ARMJIT.h"
 #include "../ARMJIT_Memory.h"
@@ -96,6 +98,22 @@ void UserBlockTransfer(ARM* cpu, u32 instr)
     }
 
     cpu->UpdateMode(cpu->CPSR, (cpu->CPSR & ~0x1F) | 0x10, true);
+    // A thread restore loads the whole user bank. Copy only when all 15
+    // aligned words share one main-RAM page, away from both TCM overlays.
+    if constexpr (Num == 0)
+    {
+        auto* cpu9 = static_cast<ARMv5*>(cpu);
+        const u32 addr = (base + (preinc ? 4 : 0)) & ~3u;
+        constexpr u32 bytes = 15 * sizeof(u32);
+        if ((instr & 0xFFFF) == 0x7FFF && !(instr & (1 << 21)) && (addr >> 24) == 2
+            && (addr & 0xFFF) <= 4096 - bytes && addr >= cpu9->ITCMSize
+            && (addr & cpu9->DTCMMask) != cpu9->DTCMBase)
+        {
+            std::memcpy(cpu->R, cpu->NDS.MainRAM + (addr & cpu->NDS.MainRAMMask), bytes);
+            cpu->UpdateMode((cpu->CPSR & ~0x1F) | 0x10, cpu->CPSR, true);
+            return;
+        }
+    }
     for (int i = 0; i < 15; i++)
     {
         if (!(instr & (1 << i)))
@@ -369,6 +387,71 @@ void HasCode(WasmCode& code, const AddressRange* index, u32 mask)
     code.I32Const(1);
     code.Op(W_I32And);
 }
+
+// Specialize a site for the memory seen while decoding. Only the guard is
+// selected at compile time. A remap or a different runtime address still
+// takes the full bus path, including code invalidation for every store.
+template <typename F>
+void Access9(WasmCode& code, ARMv5& cpu, u32 hint, int size, bool store, bool signExtend, F slow)
+{
+    u32 base, mask;
+    const bool dtcm = (hint & cpu.DTCMMask) == cpu.DTCMBase;
+    if (hint < cpu.ITCMSize && !store)
+    {
+        code.LocalGet(LocalT);
+        code.LocalGet(LocalITCMSize);
+        code.Op(W_I32LtU);
+        base = Pointer(cpu.ITCM);
+        mask = ITCMPhysicalSize - 1;
+    }
+    else if (dtcm || (hint >> 24) == 2)
+    {
+        code.LocalGet(LocalT);
+        code.LocalGet(LocalITCMSize);
+        code.Op(W_I32GeU);
+        code.LocalGet(LocalT);
+        code.LocalGet(LocalDTCMMask);
+        code.Op(W_I32And);
+        code.LocalGet(LocalDTCMBase);
+        code.Op(dtcm ? W_I32Eq : W_I32Ne);
+        code.Op(W_I32And);
+        if (!dtcm)
+        {
+            code.LocalGet(LocalT);
+            code.I32Const(24);
+            code.Op(W_I32ShrU);
+            code.I32Const(2);
+            code.Op(W_I32Eq);
+            code.Op(W_I32And);
+            if (store)
+            {
+                HasCode(code, cpu.NDS.JIT.CodeIndexMainRAM, cpu.NDS.MainRAMMask);
+                code.Op(W_I32Eqz);
+                code.Op(W_I32And);
+            }
+        }
+        base = dtcm ? Pointer(cpu.DTCM) : Pointer(cpu.NDS.MainRAM);
+        mask = dtcm ? DTCMPhysicalSize - 1 : cpu.NDS.MainRAMMask;
+    }
+    else
+    {
+        slow();
+        return;
+    }
+    if (store)
+    {
+        code.If();
+        StoreSized(code, base, mask, size);
+    }
+    else
+    {
+        code.IfI32();
+        LoadSized(code, base, mask, size, signExtend);
+    }
+    code.Else();
+    slow();
+    code.End();
+}
 }
 
 void Compiler::Comp_MemRead(int size, bool signExtend)
@@ -397,44 +480,9 @@ void Compiler::Comp_MemRead(int size, bool signExtend)
         }
     };
 
-    // A profiled I/O load is unlikely to hit RAM. Skip emitting the RAM
-    // paths: the helper still checks the actual address, TCM and alignment.
-    if (Num == 0 && (CurInstr.DataRegion >> 24) == 0x04)
-    {
-        slow();
-        return;
-    }
-
     if (Num == 0)
     {
-        ARMv5* cpu9 = (ARMv5*)CurCPU;
-        // ITCM first, then DTCM, then main RAM
-        Code.LocalGet(LocalT);
-        Code.LocalGet(LocalITCMSize);
-        Code.Op(W_I32LtU);
-        Code.IfI32();
-        LoadSized(Code, Pointer(cpu9->ITCM), ITCMPhysicalSize - 1, size, signExtend);
-        Code.Else();
-        Code.LocalGet(LocalT);
-        Code.LocalGet(LocalDTCMMask);
-        Code.Op(W_I32And);
-        Code.LocalGet(LocalDTCMBase);
-        Code.Op(W_I32Eq);
-        Code.IfI32();
-        LoadSized(Code, Pointer(cpu9->DTCM), 0x3FFF, size, signExtend);
-        Code.Else();
-        Code.LocalGet(LocalT);
-        Code.I32Const(24);
-        Code.Op(W_I32ShrU);
-        Code.I32Const(0x02);
-        Code.Op(W_I32Eq);
-        Code.IfI32();
-        LoadSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size, signExtend);
-        Code.Else();
-        slow();
-        Code.End();
-        Code.End();
-        Code.End();
+        Access9(Code, *static_cast<ARMv5*>(CurCPU), CurInstr.DataRegion, size, false, signExtend, slow);
     }
     else
     {
@@ -482,46 +530,9 @@ void Compiler::Comp_MemWrite(int size)
         }
     };
 
-    // As for reads, this hint never selects a device or bypasses the bus.
-    if (Num == 0 && (CurInstr.DataRegion >> 24) == 0x04)
-    {
-        slow();
-        return;
-    }
-
     if (Num == 0)
     {
-        ARMv5* cpu9 = (ARMv5*)CurCPU;
-        Code.LocalGet(LocalT);
-        Code.LocalGet(LocalITCMSize);
-        Code.Op(W_I32LtU);
-        Code.If();
-        slow();
-        Code.Else();
-        Code.LocalGet(LocalT);
-        Code.LocalGet(LocalDTCMMask);
-        Code.Op(W_I32And);
-        Code.LocalGet(LocalDTCMBase);
-        Code.Op(W_I32Eq);
-        Code.If();
-        StoreSized(Code, Pointer(cpu9->DTCM), 0x3FFF, size);
-        Code.Else();
-        // main RAM without code in the written bytes
-        Code.LocalGet(LocalT);
-        Code.I32Const(24);
-        Code.Op(W_I32ShrU);
-        Code.I32Const(0x02);
-        Code.Op(W_I32Eq);
-        HasCode(Code, NDS.JIT.CodeIndexMainRAM, NDS.MainRAMMask);
-        Code.Op(W_I32Eqz);
-        Code.Op(W_I32And);
-        Code.If();
-        StoreSized(Code, Pointer(NDS.MainRAM), NDS.MainRAMMask, size);
-        Code.Else();
-        slow();
-        Code.End();
-        Code.End();
-        Code.End();
+        Access9(Code, *static_cast<ARMv5*>(CurCPU), CurInstr.DataRegion, size, true, false, slow);
     }
     else
     {
@@ -680,8 +691,8 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
         Code.LocalSet(LocalCond);
     }
 
-    // Inline when the whole transfer is in one fast region (and, for a store, no JIT code in the
-    // 512-byte pages of its first and last word); otherwise the slow block transfer function.
+    // Inline only within one mapping. Stores to executable memory must also
+    // fit within one 512-byte code-index page with no compiled instructions.
     struct Region
     {
         u32 Base, Mask;
@@ -692,8 +703,14 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
     int regionCount = 0;
     if (Num == 0)
     {
-        regions[regionCount++] = {Pointer(((ARMv5*)CurCPU)->DTCM), 0x3FFF, nullptr, 0};
-        regions[regionCount++] = {Pointer(NDS.MainRAM), NDS.MainRAMMask, NDS.JIT.CodeIndexMainRAM, 1};
+        // ARM9 LDM/STM sites usually stay in one region. Avoid emitting
+        // a full copy of a long transfer for every possible mapping. The
+        // observed address only selects a guard, never the actual mapping.
+        const auto* cpu9 = static_cast<const ARMv5*>(CurCPU);
+        if ((CurInstr.DataRegion & cpu9->DTCMMask) == cpu9->DTCMBase)
+            regions[regionCount++] = {Pointer(cpu9->DTCM), DTCMPhysicalSize - 1, nullptr, 0};
+        else if ((CurInstr.DataRegion >> 24) == 2)
+            regions[regionCount++] = {Pointer(NDS.MainRAM), NDS.MainRAMMask, NDS.JIT.CodeIndexMainRAM, 1};
     }
     else
     {
@@ -702,11 +719,14 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
     }
     const u32 span = (regsCount - 1) * 4;
 
-    // the first word's address, aligned
-    Code.LocalGet(LocalT);
-    Code.I32Const(~3);
-    Code.Op(W_I32And);
-    Code.LocalSet(LocalT3);
+    if (regionCount)
+    {
+        // the first word's address, aligned
+        Code.LocalGet(LocalT);
+        Code.I32Const(~3);
+        Code.Op(W_I32And);
+        Code.LocalSet(LocalT3);
+    }
 
     auto inRegion = [&](const Region& region) {
         // the first word in the region, and the transfer not wrapping past its end
@@ -742,17 +762,6 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
                 Code.LocalGet(LocalDTCMBase);
                 Code.Op(W_I32Ne);
                 Code.Op(W_I32And);
-                if (span)
-                {
-                    Code.LocalGet(LocalT3);
-                    Code.I32Const(span);
-                    Code.Op(W_I32Add);
-                    Code.LocalGet(LocalDTCMMask);
-                    Code.Op(W_I32And);
-                    Code.LocalGet(LocalDTCMBase);
-                    Code.Op(W_I32Ne);
-                    Code.Op(W_I32And);
-                }
             }
             break;
         case 2:
@@ -763,36 +772,31 @@ s32 Compiler::Comp_MemAccessBlock(int rn, u16 regs, bool store, bool preinc, boo
             Code.Op(W_I32Eq);
             break;
         }
-        // A single-word LDM/STM has no second endpoint or wrap to check.
+        // DTCM can be mapped in units as small as 4 KiB. A single page
+        // guard covers all words, even when CP15 changes after compilation.
+        const bool checkCode = store && region.CodeIndex;
         if (span)
+        {
+            const u32 pageMask = checkCode ? 0x1FF : (Num == 0 ? 0xFFF : region.Mask);
+            Code.LocalGet(LocalT3);
+            Code.I32Const(pageMask);
+            Code.Op(W_I32And);
+            Code.I32Const(pageMask - span);
+            Code.Op(W_I32LeU);
+            Code.Op(W_I32And);
+        }
+        if (checkCode)
         {
             Code.LocalGet(LocalT3);
             Code.I32Const(region.Mask);
             Code.Op(W_I32And);
-            Code.I32Const(region.Mask - span);
-            Code.Op(W_I32LeU);
+            Code.I32Const(9);
+            Code.Op(W_I32ShrU);
+            Code.I32Const(sizeof(AddressRange));
+            Code.Op(W_I32Mul);
+            Code.I32Load(Pointer(region.CodeIndex) + offsetof(AddressRange, Code));
+            Code.Op(W_I32Eqz);
             Code.Op(W_I32And);
-        }
-        if (store && region.CodeIndex)
-        {
-            for (int end = 0; end < (span ? 2 : 1); end++)
-            {
-                Code.LocalGet(LocalT3);
-                if (end)
-                {
-                    Code.I32Const(span);
-                    Code.Op(W_I32Add);
-                }
-                Code.I32Const(region.Mask);
-                Code.Op(W_I32And);
-                Code.I32Const(9);
-                Code.Op(W_I32ShrU);
-                Code.I32Const(sizeof(AddressRange));
-                Code.Op(W_I32Mul);
-                Code.I32Load(Pointer(region.CodeIndex) + offsetof(AddressRange, Code));
-                Code.Op(W_I32Eqz);
-                Code.Op(W_I32And);
-            }
         }
     };
 

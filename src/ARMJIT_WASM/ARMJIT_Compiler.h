@@ -5,7 +5,8 @@
     works out its timing; a back end turns the block into host code. This back end writes each
     block as a small WebAssembly module with one function, f(cpu), which the browser compiles;
     the function goes into the module's function table, and its table index is the block's
-    JitBlockEntry. ARM_Dispatch calls it through the table.
+    JitBlockEntry. ARM_Dispatch calls it through the table and adds its returned cycle
+    delta to the cycles already charged by helpers.
 
     It follows the x64 back end's structure and timing: guest registers live in WebAssembly
     locals for the length of a block (melonDS's RegisterCache), the CPSR in a local, and

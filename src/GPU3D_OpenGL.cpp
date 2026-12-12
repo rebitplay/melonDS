@@ -471,8 +471,8 @@ u32* GLRenderer3D::SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, 
     u32 alpha = (poly->Attr >> 16) & 0x1F;
 
     // Z should always fit within 16 bits, so it's okay to do this
-    u32 zshift = 0;
-    while (z > 0xFFFF) { z >>= 1; zshift++; }
+    const u32 zshift = 16 - __builtin_clz(z | 0x8000u);
+    z >>= zshift;
 
     u32 x, y;
     if (ScaleFactor > 1)
@@ -755,8 +755,8 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                 u32 w = (u32)cW;
 
                 u32 z = (u32)cZ;
-                u32 zshift = 0;
-                while (z > 0xFFFF) { z >>= 1; zshift++; }
+                const u32 zshift = 16 - __builtin_clz(z | 0x8000u);
+                z >>= zshift;
 
                 // build center vertex
                 *vptr++ = cX | (cY << 16);
