@@ -82,6 +82,9 @@ Layout layout = Layout::TopBottom;
 bool touchEnabled = true;
 bool jitEnabled = true;
 
+// Recore (native/src/recore_core.c): hands the loaded content's buffer to the core
+extern "C" void* recore_core_take_content(uint32_t* size) __attribute__((weak));
+
 // the OpenGL renderer on Recore's WebGL2 context (rebit_gl.h)
 bool glWanted = false;      // melonds_opengl_renderer, read at load
 bool glActive = false;      // the GLRenderer runs
@@ -950,10 +953,20 @@ RETRO_API bool retro_load_game(const retro_game_info* game)
         memcpy(cartArgs.SRAM.get(), save.data(), save.size());
         cartArgs.SRAMLength = save.size();
     }
-    // One copy for melonDS's cartridge: Recore keeps game->data for the session, so a third copy
-    // (a frontend vector) made a 128 MB cartridge need ~384 MB and phones ran out of memory at load.
-    auto rom = std::make_unique<u8[]>(game->size);
-    memcpy(rom.get(), game->data, game->size);
+    // The cartridge takes Recore's own buffer: a copy made a 512 MB ROM need over 1 GB of Wasm memory
+    // and old Android WebViews (AYN Thor, Chrome 109) refused it at load (Harbor #1130, #748). Recore
+    // allocates it with malloc, and Emscripten's operator delete[] for u8 is free. A Recore without
+    // recore_core_take_content (weak) keeps its buffer, and the cartridge gets a copy as before.
+    std::unique_ptr<u8[]> rom;
+    uint32_t taken = 0;
+    void* data = recore_core_take_content ? recore_core_take_content(&taken) : nullptr;
+    if (data)
+        rom.reset(static_cast<u8*>(data)); // game->data itself (recore_load_game), game->size bytes
+    else
+    {
+        rom = std::make_unique<u8[]>(game->size);
+        memcpy(rom.get(), game->data, game->size);
+    }
     auto cart = NDSCart::ParseROM(std::move(rom), (u32)game->size, nullptr, std::move(cartArgs));
     if (!cart)
     {
